@@ -4,6 +4,9 @@
 
 > *Part of the [project-you-apps](https://github.com/project-you-apps) / Mem\*Suite ecosystem alongside **Membot** (persistent semantic cartridges) and **Membraine** (safe headless-Chromium web reader).*
 
+![Memport v0.6 Flight Deck running the 6-Agent Polymath Research Colloquium](docs/assets/memport-polymath-colloquium.jpg)
+*Live Flight Deck: Guarded Controller's Chair (`TOWER · GUARDED`), a 6-scientist **Polymath Research Colloquium** (`COMPLETED` emerald halo + Shared Blackboard `team-polymath-lab`), a locally generated Working Paper Abstract with Convergence vs. Clashes table & 3 falsifiable experiments (`qwen2.5:14b` + `gemma4:latest`), and live `Hold at Gate` / ATC Radio handoffs.*
+
 ---
 
 ## Why Memport Exists
@@ -58,7 +61,7 @@ Short, focused guides — pick any topic and read in ~2 minutes:
 | **[02 · Flight Deck, Desk View & Floating Palettes](docs/02-flight-deck-and-controls.md)** | Guarded Controller's Chair, Bay Cards, Live Streaming Progress Bars, Adobe-style Floating Palettes (`❐`), `◫ Layouts`, `TERSE/VERBOSE` Footprints, and `🖥 Desk View` |
 | **[03 · Teams, Autopilot & Safety Controls](docs/03-teams-autopilot-and-safety.md)** | `MANUAL` / `AUTO` / `AUTOPILOT` (3-pass batching), `🚦 Hold at Gate`, `🌀 Wrap Up`, `⏸ HOLD ALL`, Principal Task-Locks (`🔒`) & `✓ Ack & Release`, Cue Interjections, and Per-Story Draft Buffers |
 | **[04 · Persistent Memory, Why Notes & Concept Clusters](docs/04-memory-and-concept-clusters.md)** | Membot cartridges, Why Notes (`reasoning`), Targeted `membox_search` Episodic Recall, Hot Stacks, Shared Team Blackboard Carts, and Concept Clusters (`CC`) |
-| **[05 · Blueprints, Hangar, Resources & Tools](docs/05-blueprints-resources-and-tools.md)** | Unlimited Hangar vs. 10 Active Bays, 5 Safety-First Mission Blueprints (Newsroom, Personal Assistant, Office Manager, Repo Cartographer, Tech Radar CC), Scoped `📦 Resources`, Per-Bay Tool Allowlists, RSS Wire/Broadcast, and Flight Scheduler |
+| **[05 · Blueprints, Hangar, Resources & Tools](docs/05-blueprints-resources-and-tools.md)** | Unlimited Hangar vs. 10 Active Bays, 8 Safety-First Mission Blueprints (Newsroom, Personal Assistant, Office Manager, Repo Cartographer, Tech Radar CC, Polymath Colloquium, PR Review & Security Guardian, Incident Postmortem), Scoped `📦 Resources`, Per-Bay Tool Allowlists (incl. read-only `repo_scan` & `paper_search`), RSS Wire/Broadcast, and Flight Scheduler |
 | **[06 · Native MCP Server & Hybrid Cloud/Local Fleet](docs/06-mcp-api-and-hybrid-fleet.md)** | Connecting Antigravity / Claude Code / Cursor to `POST /mcp` (10 typed tools), Cloudflare Workers AI parallel scouts + Neuron Gauge, and Ollama VRAM tuning |
 
 ---

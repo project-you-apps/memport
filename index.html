@@ -2808,7 +2808,7 @@
           `<div class="fp-log-line"><b>[${esc(lg.phase)}]</b> ${esc(lg.message)} <span style="color:var(--muted)">(${esc((lg.created_at||'').slice(11,19))}Z)</span></div>`
         ).join('') || '<div style="color:var(--muted);font-size:11px;font-style:italic">No local flights logged yet — hit [Take Off] to launch.</div>';
 
-        const allTools = state.data?.all_pilot_tools || ['rss_wire', 'web_search', 'paper_search', 'membraine_read', 'hn_comments', 'weather', 'resources_read', 'membox_read', 'membox_write', 'draft_export'];
+        const allTools = state.data?.all_pilot_tools || ['rss_wire', 'web_search', 'paper_search', 'repo_scan', 'membraine_read', 'hn_comments', 'weather', 'resources_read', 'membox_read', 'membox_write', 'draft_export'];
         const curTools = new Set(b.tools || []);
         const toolsChecks = allTools.map(tk =>
           `<label style="font-family:var(--mono);font-size:10px;display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:4px;border:1px solid var(--border);background:#0c1322;cursor:pointer">

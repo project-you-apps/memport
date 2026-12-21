@@ -14,7 +14,7 @@ Memport separates **storage** from the **active tarmac**:
 
 ---
 
-## 2. Six Safety-First Mission Blueprints (`📋 Blueprints`)
+## 2. Eight Safety-First Mission Blueprints (`📋 Blueprints`)
 
 Open **`🏠 Hangar & Teams → 📋 Blueprints`** to deploy a complete multi-agent team + scoped resources + safety gates in one click:
 
@@ -23,9 +23,11 @@ Open **`🏠 Hangar & Teams → 📋 Blueprints`** to deploy a complete multi-ag
 | **📰 AI Newsroom** | `Researcher → Analyst → Journalist` | Read-only RSS/web intake; local Markdown drafts + Masthead + RSS 2.0 broadcast |
 | **📬 Personal Assistant & Inbox Organizer** | `Inbox Triager → Day Planner → Reply Drafter` | Read-only Gmail/Calendar triage, **`🔒 USER ONLY`** private rules, **`🚦 Hold at Gate` ARMED** before Reply Drafter |
 | **🗂 Office Manager / Ops Desk** | `Ops Intake (Auto-Claim) → Docs Clerk → Status Reporter` | Shared `team-office-manager` blackboard, Drive/Sheets/OpenOffice slots, **`🚦 Hold at Gate` ARMED** before Status Reporter |
-| **🧭 Repo Cartographer & Tribal-Memory Builder** | `Codebase Scout → Architecture Analyst → ADR Writer` | Read-only repo scan, persistent `team-repo-memory` cart with Why Notes, **`🚦 Hold at Gate` ARMED** before doc export, **`🔒 USER ONLY`** secret rules |
+| **🧭 Repo Cartographer & Tribal-Memory Builder** | `Codebase Scout → Architecture Analyst → ADR Writer` | Read-only `repo_scan`, persistent `team-repo-memory` cart with Why Notes, **`🚦 Hold at Gate` ARMED** before doc export, **`🔒 USER ONLY`** secret rules |
 | **🧠 Tech Radar → Concept Cluster Builder** | `ArXiv/HN/Web Scout → Benchmark Fact-Checker → CC Synthesizer` | Membraine prompt-injection scanning on primary sources → distills into permanent searchable `cc-tech-radar` Concept Cluster |
 | **🔬 Polymath Research Colloquium (6-Agent Seminar)** | `Linguist → AI/ML → Physicist → Math → Music → PI Synthesizer` | Independent Round-1 anti-sycophancy memos, live **arXiv + OpenAlex (`paper_search`)** verified citations, Shared `team-polymath-lab` Blackboard, and **`🚦 Hold at Gate` ARMED** before PI Abstract Synthesis |
+| **🛡️ PR Review & Security Regression Guardian** | `Diff & Stub Scout → Security & Invariant Auditor → PR Verdict & Fix Plan` | Strictly read-only `repo_scan` (git status/log/diff + heuristic scan for stubs/TODOs, `eval`/`exec`, `shell=True`, bare `except`, unsafe loads, XSS sinks — long token strings auto-redacted), **`🔒 USER ONLY`** secret exclusion, and **`🚦 Hold at Gate` ARMED** before PR Verdict export |
+| **🚨 Incident Postmortem & Runbook Desk** | `Log & Timeline Triager → Root-Cause Analyst → Postmortem & Runbook Writer` | Read-only log/repo triage (`repo_scan` + `resources_read`), blameless timeline + verified root causes, Shared `team-ops-postmortem` Blackboard, and **`🚦 Hold at Gate` ARMED** before publishing Runbook/Postmortem |
 
 > **Share Your Own Workflows:** Open **`🧩 Team Builder`** inside Hangar & Teams and click **`📋 Export JSON`** on any team to copy its complete config, pilots, feeds, and scoped resources as a reusable Blueprint JSON!
 
@@ -50,6 +52,7 @@ Every pilot only receives the exact tools checked in its Floating Palette (`❐`
 | `rss_wire` | Reads the team's editable live RSS/Atom feeds (`📰 Feeds`) |
 | `web_search` | Zero-key, zero-CAPTCHA general search (Wikipedia Action Search + HN Algolia) |
 | `paper_search` | Zero-key verified academic literature search (**arXiv Atom API + OpenAlex Works API** with DOIs, arXiv URLs & citation counts) |
+| `repo_scan` | Strictly read-only local repository & git audit confined to the workspace (`git status`/`log`/`diff --stat`, file inventory, and heuristic flagging of `TODO`/stubs, `eval`/`exec`, `shell=True`, bare `except`, unsafe loads, TLS-off, and XSS sinks — with automatic secret-token redaction) |
 | `membraine_read` | Deep-reads full web articles via Membraine `8300` (headless Chromium + prompt-injection scanner) |
 | `hn_comments` | Fetches primary-source Hacker News item & comment threads via Algolia API |
 | `weather` | Zero-key Open-Meteo 7-day forecast lookup (for local/generalist tickets) |

@@ -75,7 +75,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 VALID_RESOURCE_SCOPES = ("everyone", "team", "bay", "user")
 VALID_RESOURCE_KINDS = ("url", "file", "dir", "tool", "connector", "note")
-ALL_PILOT_TOOLS = ("rss_wire", "web_search", "paper_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write", "draft_export")
+ALL_PILOT_TOOLS = ("rss_wire", "web_search", "paper_search", "repo_scan", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write", "draft_export")
 DEFAULT_TOOLS_BY_ROLE: dict[str, list[str]] = {
     "researcher": ["rss_wire", "web_search", "paper_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write"],
     "analyst": ["resources_read", "membox_read", "membox_write"],
@@ -179,12 +179,12 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "max_followups": 2,
         "shared_cart_id": "team-repo-memory",
         "pilots": [
-            {"bay_id": "code-scout", "label": "Codebase Scout", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "repo-scout", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["web_search", "resources_read", "membox_read", "membox_write"]},
-            {"bay_id": "arch-analyst", "label": "Architecture & Gotcha Analyst", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "repo-arch", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "code-scout", "label": "Codebase Scout", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "repo-scout", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["repo_scan", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "arch-analyst", "label": "Architecture & Gotcha Analyst", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "repo-arch", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["repo_scan", "resources_read", "membox_read", "membox_write"]},
             {"bay_id": "adr-writer", "label": "ADR & Onboarding Writer (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "repo-docs", "fuel_preset": "feature", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
         ],
         "resources": [
-            {"scope_type": "team", "scope_id": "repo-cartographer", "kind": "dir", "label": "Target Codebase Directory", "uri": "memport-proto/", "notes": "Point this scoped resource at whichever repo you want the crew to map"},
+            {"scope_type": "team", "scope_id": "repo-cartographer", "kind": "dir", "label": "Target Codebase Directory", "uri": ".", "notes": "Read-only scoped repo directory for repo_scan"},
             {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Private Security / Secret Handling Rules", "uri": "local://repo-security-rules", "notes": "🔒 USER ONLY by default — never expose tokens or secrets to worker prompts"},
         ],
     },
@@ -229,6 +229,47 @@ MISSION_BLUEPRINTS: list[dict[str, Any]] = [
         "resources": [
             {"scope_type": "team", "scope_id": "polymath-lab", "kind": "file", "label": "Seed Transcript: Hyperdimensional Embeddings (Math/Physics/Language/Music)", "uri": "docs/seed-hyperdimensional-embeddings.md", "notes": "Primary research seed framing Gauge Freedom, Smoothness vs. Exactness, and Attractor Dynamics"},
             {"scope_type": "team", "scope_id": "polymath-lab", "kind": "note", "label": "Anti-Sycophancy & Citation Integrity Protocol", "uri": "rule://polymath/rigor-protocol", "notes": "Never act as a cheerleader. Every specialist MUST document (1) formal bridges, (2) where the analogy breaks down with counterexamples, (3) a testable prediction/morphism, and (4) ONLY verified citations from retrieved arXiv/OpenAlex literature."},
+        ],
+    },
+    {
+        "blueprint_id": "pr-review-squad",
+        "label": "PR Review & Security Regression Guardian",
+        "icon": "🛡️",
+        "safety_note": "SAFETY FIRST: Strictly read-only repo_scan & git diff inspection, persistent regression memory with Why Notes, and 🚦 Hold at Gate ARMED before Patch/Test Proposer!",
+        "description": "Audits local repos and PR diffs for overlooked bugs, security holes, TODO stubs, and past regressions — remembering recurring codebase gotchas across sessions.",
+        "team_id": "pr-review-squad",
+        "mode": "auto",
+        "max_followups": 1,
+        "shared_cart_id": "team-pr-review",
+        "pilots": [
+            {"bay_id": "diff-scout", "label": "Diff & Stub Scout", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "pr-scout", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["repo_scan", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "sec-auditor", "label": "Security & Edge-Case Auditor", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "pr-security", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["repo_scan", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "patch-proposer", "label": "Patch & Test Proposer (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "pr-proposals", "fuel_preset": "feature", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "pr-review-squad", "kind": "dir", "label": "Audit Target Repository", "uri": ".", "notes": "Read-only repo_scan target (set to any confined workspace directory)"},
+            {"scope_type": "team", "scope_id": "pr-review-squad", "kind": "note", "label": "Security & Audit Checklist", "uri": "rule://pr-review/audit-checklist", "notes": "Report ONLY real file:line findings from repo_scan or inspected files: security holes (XSS/injection/eval/shell/auth), bare excepts, forgotten TODO/stubs, race conditions, and missing tests."},
+            {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Private Deployment & Credential Boundaries", "uri": "local://pr-private-boundaries", "notes": "🔒 USER ONLY by default — never expose production keys or SSH creds to worker bays"},
+        ],
+    },
+    {
+        "blueprint_id": "ops-postmortem",
+        "label": "Incident Postmortem & Runbook Desk",
+        "icon": "🚨",
+        "safety_note": "SAFETY FIRST: Read-only log & repo triage, permanent searchable runbooks cart with Why Notes, and 🚦 Hold at Gate ARMED before publishing Runbook/Postmortem!",
+        "description": "Triages server/app failures, isolates root causes against recent git changes, and compiles permanent searchable runbooks so repeat incidents resolve in seconds.",
+        "team_id": "ops-postmortem",
+        "mode": "auto",
+        "max_followups": 1,
+        "shared_cart_id": "team-runbooks",
+        "pilots": [
+            {"bay_id": "log-triage", "label": "Log & Git Triage Scout", "role": "researcher", "model": "qwen2.5:7b", "cart_id": "ops-triage", "fuel_preset": "brief", "hold_gate": False, "auto_claim": True, "tools": ["repo_scan", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "rca-analyst", "label": "Root-Cause Analyst", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "ops-rca", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["repo_scan", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "runbook-writer", "label": "Runbook & Postmortem Writer (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "ops-runbooks", "fuel_preset": "feature", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "ops-postmortem", "kind": "dir", "label": "Service Repository Root", "uri": ".", "notes": "Read-only repo_scan target for correlating incidents with recent commits"},
+            {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Production Host & Escalation Contacts", "uri": "local://ops-private-escalation", "notes": "🔒 USER ONLY by default — private host IPs & on-call numbers stay hidden from agents"},
         ],
     },
 ]
@@ -1715,6 +1756,97 @@ def _build_paper_search_query(bay_id: str, bay_label: str, mission: str, cue_blo
     return first_line[:130] if len(first_line) >= 8 else ""
 
 
+def run_readonly_repo_scan(visible_resources: list[dict[str, Any]], max_chars: int = 4400) -> dict[str, Any]:
+    """Strictly read-only codebase & git audit confined to TESTBED_DIR / HERE (never writes or executes repo code)."""
+    target_dir = HERE
+    for r in visible_resources:
+        if r.get("kind") == "dir":
+            uri = str(r.get("uri") or "").strip().replace("\\", "/")
+            if not uri or uri in (".", "./"):
+                target_dir = HERE
+                break
+            stripped = uri[len("memport-proto/"):] if uri.startswith("memport-proto/") else uri
+            for base, cand in ((TESTBED_DIR, uri), (HERE, stripped), (HERE, uri)):
+                p = (base / cand).resolve()
+                try:
+                    p.relative_to(base.resolve())
+                except ValueError:
+                    continue
+                if p.exists() and p.is_dir():
+                    target_dir = p
+                    break
+            break
+
+    lines: list[str] = [f"TARGET REPO DIRECTORY (READ-ONLY): {target_dir.name}/"]
+    # 1. Read-only git status, recent commits & diff stat
+    if (target_dir / ".git").exists():
+        for label, cmd in (
+            ("GIT STATUS", ["git", "-C", str(target_dir), "status", "--short"]),
+            ("RECENT COMMITS", ["git", "-C", str(target_dir), "log", "-n", "6", "--oneline"]),
+            ("GIT DIFF STAT", ["git", "-C", str(target_dir), "diff", "--stat"]),
+        ):
+            try:
+                out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=4.0).strip()
+                if out:
+                    lines.append(f"\n[{label}]\n" + out[:700])
+            except Exception:
+                pass
+
+    # 2. Inventory source files & static health/security/stub signals
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "drafts", "cartridges"}
+    src_exts = {".py", ".js", ".ts", ".tsx", ".html", ".ps1", ".sh", ".md", ".json"}
+    file_stats: list[str] = []
+    findings: list[str] = []
+    audit_rules = [
+        ("STUB/TODO", re.compile(r"\b(?:TODO|FIXME|XXX|HACK|NotImplementedError)\b")),
+        ("EXEC/EVAL", re.compile(r"\b(?:eval|exec)\s*\(")),
+        ("SUBPROC_SHELL", re.compile(r"shell\s*=\s*True")),
+        ("BARE_EXCEPT", re.compile(r"^\s*except\s*:\s*$")),
+        ("UNSAFE_LOAD", re.compile(r"\b(?:pickle\.loads?|yaml\.load)\s*\(")),
+        ("TLS_VERIFY_OFF", re.compile(r"verify\s*=\s*False")),
+        ("XSS_SINK", re.compile(r"\.innerHTML\s*=(?![^\n]*esc\()")),
+    ]
+    scanned_files = 0
+    total_hits = 0
+    per_file_tag: dict[tuple[str, str], int] = {}
+    for root_p, dirnames, filenames in os.walk(target_dir):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in skip_dirs]
+        for fn in sorted(filenames):
+            fp = Path(root_p) / fn
+            if fp.suffix.lower() not in src_exts or fp.name.endswith(".email.html"):
+                continue
+            try:
+                rel = str(fp.relative_to(target_dir)).replace("\\", "/")
+                raw = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            scanned_files += 1
+            lc = raw.count("\n") + 1
+            file_stats.append(f"- {rel} ({lc} lines, {round(fp.stat().st_size / 1024.0, 1)} KB)")
+            if fp.suffix.lower() in (".py", ".js", ".ts", ".tsx", ".html", ".ps1", ".sh"):
+                for lno, ltxt in enumerate(raw.splitlines(), 1):
+                    for tag, rx in audit_rules:
+                        if rx.search(ltxt):
+                            total_hits += 1
+                            key = (rel, tag)
+                            per_file_tag[key] = per_file_tag.get(key, 0) + 1
+                            if per_file_tag[key] <= 4 and len(findings) < 36:
+                                snippet = ltxt.strip()[:95]
+                                # Redact any literal token-looking runs just in case
+                                snippet = re.sub(r"[A-Za-z0-9_-]{28,}", "<REDACTED>", snippet)
+                                findings.append(f"- [{tag}] {rel}:{lno} -> {snippet}")
+
+    capped = [f"{rel} [{tag}]: {cnt} total" for (rel, tag), cnt in sorted(per_file_tag.items()) if cnt > 4]
+    lines.append(f"\n[SOURCE INVENTORY · {scanned_files} files]\n" + "\n".join(file_stats[:28]))
+    if findings:
+        cap_note = (" · capped summary: " + "; ".join(capped)) if capped else ""
+        lines.append(f"\n[STATIC AUDIT SIGNALS · {total_hits} total hit(s){cap_note} (verify each in context!)]\n" + "\n".join(findings[:32]))
+    else:
+        lines.append("\n[STATIC AUDIT SIGNALS]\n- 0 heuristic hits across scanned files.")
+    text = "\n".join(lines)[:max_chars]
+    return {"dir": target_dir.name, "files": scanned_files, "findings": total_hits, "text": text}
+
+
 def get_latest_flight_trail(bay_id: str) -> list[dict[str, Any]]:
     """Return chronological steps of the bay's most recent flight (from latest TAKEOFF onward)."""
     with _DB_LOCK, get_db() as conn:
@@ -2661,6 +2793,26 @@ def _execute_bay_flight(
                     hot_topics.append(f"weather:{w_loc[:20]}")
                 except Exception as exc:
                     append_flight_log(bay_id, "WEATHER_WARN", f"Weather fetch failed for '{w_loc}': {exc}", level="WARN")
+
+        # Read-Only Codebase & Git Audit Snapshot (gated by 'repo_scan' allowlist!)
+        if "repo_scan" in bay_tools and not is_chat_reply:
+            try:
+                update_bay_fields(bay_id, ticker="Running read-only codebase & git audit (repo_scan)...")
+                rscan = run_readonly_repo_scan(visible_resources, max_chars=4400)
+                if rscan.get("text"):
+                    context_blocks.append(
+                        "=== READ-ONLY CODEBASE & GIT AUDIT SNAPSHOT (repo_scan — CITE EXACT file:line REFS!) ===\n"
+                        + rscan["text"]
+                    )
+                    append_flight_log(
+                        bay_id,
+                        "REPO_SCAN",
+                        f"Scanned {rscan['dir']}/ ({rscan['files']} files, {rscan['findings']} static audit signal(s))",
+                        detail=rscan["text"],
+                    )
+                    hot_topics.append(f"repo:{rscan['dir'][:18]}")
+            except Exception as exc:
+                append_flight_log(bay_id, "REPO_SCAN_WARN", f"Repo scan skipped: {exc}", level="WARN")
 
         # Live Academic Paper Search (arXiv Atom API + OpenAlex Works API, gated by 'paper_search' allowlist!)
         if "paper_search" in bay_tools and not is_chat_reply:
@@ -4053,7 +4205,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.6.3",
+        "version": "0.6.4",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -4264,7 +4416,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat":
