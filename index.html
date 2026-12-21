@@ -988,6 +988,23 @@
       background: rgba(167,139,250,.12);
       color: #ddd6fe;
     }
+    .sealed-pill {
+      font-family: var(--mono);
+      font-size: 9.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(251,191,36,.6);
+      background: rgba(251,191,36,.14);
+      color: #fef3c7;
+    }
+    .chat-pin-btn {
+      opacity: 0;
+      transition: opacity .15s ease;
+    }
+    .chat-msg:hover .chat-pin-btn {
+      opacity: 1;
+    }
     /* v0.6 Apple-meets-Tufte Desk View Preview (CC-memport-frontend-design) */
     body.desk-view .workspace {
       grid-template-columns: 300px minmax(0, 1fr);
@@ -1127,6 +1144,7 @@
       <!-- TAB: CART -->
       <div id="tab-cart" class="tab-pane" style="display:flex;flex-direction:column;flex:1;min-height:0;">
         <div class="toolbar">
+          <select id="cartSwitchSelect" style="max-width:225px;font-family:var(--mono);font-size:11px" title="Switch mounted/disk Membot cartridge to inspect or search (includes Concept Clusters &amp; Shared Team Blackboards)"></select>
           <input id="cartSearchInput" type="text" class="grow" placeholder="Semantic membox_search on selected cart…" />
           <button id="cartSearchBtn" class="btn-primary">Search</button>
           <button id="cartBrowseBtn">Browse Latest</button>
@@ -1448,6 +1466,7 @@
       lastChatHtml: null,
       hangarSubTab: 'pilots',
       draftFilter: 'all',
+      inspectCartId: '',
       pollInFlight: false,
     };
 
@@ -2184,6 +2203,7 @@
                       <b style="color:#f8fafc">${esc(m.sender)}</b>
                       ${m.model ? `<span class="model-badge">${esc(m.model)}</span>` : ''}
                       ${m.ref ? `<span class="tag" style="color:var(--cyan)">${esc(m.ref)}</span>` : ''}
+                      <button class="btn-xs chat-pin-btn" data-pin-chat="${m.id}" title="Pin this comment as a permanent scoped Team Resource rule">📌 Pin as Rule</button>
                       <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:10.5px">${esc(localTimeShort(m.created_at))}</span>
                     </div>
                     <div class="chat-text">${renderChatMarkdown(txt)}</div>
@@ -2200,6 +2220,29 @@
       el.innerHTML = nextHtml;
       state.lastChatHtml = nextHtml;
       if (wasNearBottom || force) el.scrollTop = el.scrollHeight;
+
+      const msgMap = Object.fromEntries(msgs.map(m => [String(m.id), m]));
+      el.querySelectorAll('[data-pin-chat]').forEach(btn => {
+        btn.onclick = async () => {
+          const m = msgMap[btn.dataset.pinChat];
+          if (!m) return;
+          const isTeamChan = (state.data?.teams || []).some(t => t.team_id === chan);
+          const r = await api('/api/resources', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              scope_type: isTeamChan ? 'team' : 'everyone',
+              scope_id: isTeamChan ? chan : '',
+              kind: 'note',
+              label: `Pinned Rule (#${chan} · ${m.sender})`,
+              uri: `rule://chat/${chan}/msg-${m.id}`,
+              notes: String(m.text || '').slice(0, 600),
+            }),
+          });
+          toast(r.ok ? `📌 Pinned to ${isTeamChan ? `TEAM:${chan}` : 'EVERYONE'} Resources!` : (r.error || 'Pin failed'));
+          await refreshState();
+        };
+      });
     }
 
     async function sendChatRoomMessage() {
@@ -2557,11 +2600,37 @@
       return list.map(m => `<option value="${esc(m)}" ${m === selectedModel ? 'selected' : ''}>${esc(m)}</option>`).join('');
     }
 
+    function cartOptionsHtml(selectedCartId) {
+      const carts = state.data?.all_carts || [];
+      const seen = new Set();
+      const opts = [];
+      for (const c of carts) {
+        seen.add(c.cart_id);
+        const icon = c.sealed ? '🔒 ' : (c.mounted ? '● ' : '○ ');
+        opts.push(`<option value="${esc(c.cart_id)}" ${c.cart_id === selectedCartId ? 'selected' : ''}>${icon}${esc(c.cart_id)} (${c.n_patterns}p)</option>`);
+      }
+      if (selectedCartId && !seen.has(selectedCartId)) {
+        opts.unshift(`<option value="${esc(selectedCartId)}" selected>○ ${esc(selectedCartId)} (new)</option>`);
+      }
+      return opts.join('') || `<option value="">No cartridges found</option>`;
+    }
+
+    function getActiveInspectCartId() {
+      const bay = getSelectedBay();
+      return state.inspectCartId || (bay ? bay.cart_id : '') || ((state.data?.all_carts || [])[0]?.cart_id || '');
+    }
+
     function populateModelAndTargetSelectors() {
       const models = state.data?.ollama_models || ['gemma4:latest'];
       const dm = $('dockModel');
       if (dm && !dm.options.length) {
         dm.innerHTML = models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+      }
+      const cs = $('cartSwitchSelect');
+      if (cs) {
+        const curC = getActiveInspectCartId();
+        cs.innerHTML = cartOptionsHtml(curC);
+        if (curC) cs.value = curC;
       }
       const bays = state.data?.bays || [];
       const teams = state.data?.teams || [];
@@ -2748,9 +2817,13 @@
         ).join('');
 
         el.querySelector('.fp-body').innerHTML = `
-          <div class="bay-meta" style="margin:0">
-            <span>cart: <b>${esc(b.cart_id)}</b> (${b.n_patterns} pat)</span>
-            <span>runs: <b>${b.runs_count}</b>${b.last_run_sec ? ` (${b.last_run_sec}s)` : ''}</span>
+          <div class="form-row" style="align-items:center;gap:6px">
+            <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">cart:</span>
+            <select data-fp-cart="${esc(bid)}" class="grow" style="font-family:var(--mono);font-size:11px" title="Hot-swap which Membot cartridge this bay reads &amp; imprints to">
+              ${cartOptionsHtml(b.cart_id)}
+            </select>
+            ${b.cart_sealed ? `<span class="sealed-pill" title="Tamper-evident Sealed Cartridge (append-only notes)">🔒 SEALED</span>` : ''}
+            <span style="font-family:var(--mono);font-size:10.5px;color:var(--muted)">runs:<b>${b.runs_count}</b></span>
           </div>
           <div class="form-row">
             <select data-fp-model="${esc(bid)}" class="grow" style="font-family:var(--mono);font-size:11px">
@@ -2795,6 +2868,8 @@
         `;
 
         el.querySelector('[data-redock]').onclick = () => dockFloatingPalette(bid);
+        const selC = el.querySelector('[data-fp-cart]');
+        if (selC) selC.onchange = () => updateBayConfig(bid, { cart_id: selC.value });
         const selM = el.querySelector('[data-fp-model]');
         selM.onchange = () => updateBayConfig(bid, { model: selM.value });
         const selF = el.querySelector('[data-fp-fuel]');
@@ -2857,7 +2932,7 @@
         : (b.open_cues > 0 ? `<span class="cue-dot" data-open-cues="${esc(b.bay_id)}" title="Click to inspect open cue(s)">${b.open_cues} cue${b.open_cues > 1 ? 's' : ''}</span>` : '');
       const cartPill = !b.cart_exists
         ? `<span class="nocart-pill" title="No .cart.npz on disk yet — click Create Carts above">No Cart</span>`
-        : '';
+        : (b.cart_sealed ? `<span class="sealed-pill" title="Tamper-evident Sealed Cartridge — core records immutable; notes append-only">🔒 SEALED</span>` : '');
       const verboseHtml = state.verbosity === 'verbose' && (b.recent_logs || []).length
         ? `<div class="verbose-trail" data-open-trail="${esc(b.bay_id)}" title="Click to open full Step Trail &amp; Save Playbook">${(b.recent_logs || []).slice(0, 3).map(lg =>
             `<div><b>[${esc(lg.phase)}]</b> ${esc(lg.message)}</div>`
@@ -3280,32 +3355,45 @@
 
     async function loadCartBrowse() {
       const bay = getSelectedBay();
-      if (!bay) return;
-      const res = await api(`/api/cart/${encodeURIComponent(bay.cart_id)}?limit=30&bay=${encodeURIComponent(bay.bay_id)}`);
+      const targetCart = getActiveInspectCartId();
+      if (!targetCart) return;
+      const bayParam = bay ? `&bay=${encodeURIComponent(bay.bay_id)}` : '';
+      const res = await api(`/api/cart/${encodeURIComponent(targetCart)}?limit=30${bayParam}`);
       if (!res.exists) {
-        $('cartContent').innerHTML = `<div class="empty">Cartridge <b>${esc(bay.cart_id)}</b> is not created on Membot <code>8250</code> yet.<br/>You can still fly this bay (output lands in Flight Log &amp; Editorial Drafts), or create the cart on 8250!</div>`;
+        $('cartContent').innerHTML = `<div class="empty">Cartridge <b>${esc(targetCart)}</b> is not created on Membot <code>8250</code> yet.<br/>You can still fly this bay (output lands in Flight Log &amp; Editorial Drafts), or create the cart on 8250!</div>`;
         return;
       }
       if (res.error) {
         $('cartContent').innerHTML = `<div class="empty" style="color:var(--red)">Error: ${esc(res.error)}</div>`;
         return;
       }
+      const sealedBanner = res.sealed
+        ? `<div class="card-item" style="border-color:rgba(251,191,36,.6);background:rgba(251,191,36,.09)">
+             <div class="card-hdr">
+               <span class="sealed-pill">🔒 SEALED · TAMPER-EVIDENT</span>
+               <b>${esc(targetCart)}</b>
+               ${res.seal_hash ? `<span class="tag">sha:${esc(res.seal_hash)}</span>` : ''}
+               ${res.sealed_at ? `<span style="margin-left:auto;color:var(--muted)">sealed ${esc(res.sealed_at)}</span>` : ''}
+             </div>
+             <div style="font-size:11.5px;color:#fef3c7">Core cartridge records are tamper-evident and immutable; only append-only notes may be added.</div>
+           </div>`
+        : '';
       const rows = res.passages || [];
       if (!rows.length) {
-        $('cartContent').innerHTML = `<div class="empty">Cartridge <b>${esc(bay.cart_id)}</b> is mounted and ready (0 passages so far). Hit <b>▸ Take Off</b> on this bay to imprint!</div>`;
+        $('cartContent').innerHTML = sealedBanner + `<div class="empty">Cartridge <b>${esc(targetCart)}</b> is mounted and ready (0 passages so far). Hit <b>▸ Take Off</b> to imprint!</div>`;
         return;
       }
-      $('cartContent').innerHTML = rows.map(p => {
+      $('cartContent').innerHTML = sealedBanner + rows.map(p => {
         const tags = Array.isArray(p.tags) ? p.tags : (typeof p.tags === 'string' && p.tags ? p.tags.split(',') : []);
         return `
           <div class="card-item">
             <div class="card-hdr">
-              <span class="idx-pill">${esc(bay.cart_id)}#${p.idx}</span>
+              <span class="idx-pill">${esc(targetCart)}#${p.idx}</span>
               ${p.agent_id ? `<span class="agent-pill">${esc(p.agent_id)}</span>` : ''}
               <span style="margin-left:auto">${esc((p.written_at || '').slice(0, 19))}</span>
             </div>
             <div class="passage-text">${esc(p.text)}</div>
-            ${p.reasoning ? `<div class="reasoning">Why: ${esc(p.reasoning)}</div>` : ''}
+            ${p.reasoning ? `<div class="reasoning">💡 Why Note: ${esc(p.reasoning)}</div>` : ''}
             ${tags.length ? `<div class="tag-row">${tags.map(t => `<span class="tag">${esc(t.trim())}</span>`).join('')}</div>` : ''}
           </div>
         `;
@@ -3314,11 +3402,13 @@
 
     async function runCartSearch() {
       const bay = getSelectedBay();
-      if (!bay) return;
+      const targetCart = getActiveInspectCartId();
+      if (!targetCart) return;
       const q = $('cartSearchInput').value.trim();
       if (!q) return loadCartBrowse();
-      $('cartContent').innerHTML = `<div class="empty">Searching <b>${esc(bay.cart_id)}</b> via Membot 8250…</div>`;
-      const res = await api(`/api/cart/${encodeURIComponent(bay.cart_id)}?q=${encodeURIComponent(q)}&bay=${encodeURIComponent(bay.bay_id)}`);
+      $('cartContent').innerHTML = `<div class="empty">Searching <b>${esc(targetCart)}</b> via Membot 8250…</div>`;
+      const bayParam = bay ? `&bay=${encodeURIComponent(bay.bay_id)}` : '';
+      const res = await api(`/api/cart/${encodeURIComponent(targetCart)}?q=${encodeURIComponent(q)}${bayParam}`);
       if (res.error) {
         $('cartContent').innerHTML = `<div class="empty" style="color:var(--red)">Search error: ${esc(res.error)}</div>`;
         return;
@@ -3328,7 +3418,7 @@
       const hdrHtml = `
         <div class="card-item" style="border-color:rgba(56,189,248,.4);background:rgba(56,189,248,.06)">
           <div class="card-hdr">
-            <span class="idx-pill">MEMBOT SEMANTIC SEARCH</span>
+            <span class="idx-pill">MEMBOT SEMANTIC SEARCH · ${esc(targetCart)}</span>
             <span>searched:${esc(meta.searched ?? '?')}</span>
             <span>returned:${esc(meta.returned ?? hits.length)}</span>
             <span>${esc(meta.ms ?? '?')}ms</span>
@@ -3341,7 +3431,7 @@
           return `
             <div class="card-item">
               <div class="card-hdr">
-                <span class="idx-pill">#${i + 1} · ${esc(bay.cart_id)}#${h.idx}</span>
+                <span class="idx-pill">#${i + 1} · ${esc(targetCart)}#${h.idx}</span>
                 <span class="tag" style="color:var(--green);border-color:rgba(52,211,153,.45)">score ${esc(h.score)}</span>
                 ${h.agent_id ? `<span class="agent-pill">${esc(h.agent_id)}</span>` : ''}
                 <span style="margin-left:auto">${esc((h.written_at || '').slice(0, 19))}</span>
@@ -3493,11 +3583,13 @@
 
     async function selectBay(bayId) {
       state.selectedBayId = bayId;
-      renderBays();
       const bay = getSelectedBay();
+      if (bay) state.inspectCartId = bay.cart_id;
+      renderBays();
       if (!bay) return;
       $('inspectorTitle').textContent = `Inspector · ${bay.label}`;
       $('inspectorMeta').textContent = `model=${bay.model} · cart=${bay.cart_id}`;
+      if ($('cartSwitchSelect')) $('cartSwitchSelect').value = bay.cart_id;
       if ([...$('msgTo').options].some(o => o.value === bay.bay_id)) $('msgTo').value = bay.bay_id;
       $('convIdInput').value = bay.conv_id || '';
       renderHotStack();
@@ -3882,6 +3974,12 @@
     };
 
     $('draftSelect').onchange = loadDraft;
+    $('cartSwitchSelect').onchange = async () => {
+      state.inspectCartId = $('cartSwitchSelect').value;
+      $('inspectorMeta').textContent = `cart=${state.inspectCartId}`;
+      if ($('cartSearchInput').value.trim()) await runCartSearch();
+      else await loadCartBrowse();
+    };
     $('cartSearchBtn').onclick = runCartSearch;
     $('cartSearchInput').onkeydown = (e) => { if (e.key === 'Enter') runCartSearch(); };
     $('cartBrowseBtn').onclick = () => { $('cartSearchInput').value = ''; loadCartBrowse(); };

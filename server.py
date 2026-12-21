@@ -2088,11 +2088,33 @@ def list_disk_carts() -> dict[str, dict[str, Any]]:
         cid = p.name[: -len(".cart.npz")]
         st = p.stat()
         count = None
+        sealed = False
+        sealed_at = ""
+        seal_hash = ""
         manifest = CARTRIDGES_DIR / f"{cid}.cart_manifest.json"
         if manifest.exists():
             try:
                 mdata = json.loads(manifest.read_text(encoding="utf-8"))
                 count = mdata.get("count")
+                sealed = bool(
+                    mdata.get("sealed")
+                    or mdata.get("is_sealed")
+                    or mdata.get("seal_hash")
+                    or mdata.get("sealed_at")
+                    or str(mdata.get("status", "")).lower() == "sealed"
+                )
+                sealed_at = str(mdata.get("sealed_at") or "")
+                seal_hash = str(mdata.get("seal_hash") or mdata.get("sha256") or "")[:16]
+            except Exception:
+                pass
+        # Also detect optional sidecar .seal.json if Membot writes one
+        seal_sidecar = CARTRIDGES_DIR / f"{cid}.seal.json"
+        if seal_sidecar.exists():
+            sealed = True
+            try:
+                sd = json.loads(seal_sidecar.read_text(encoding="utf-8"))
+                sealed_at = sealed_at or str(sd.get("sealed_at") or "")
+                seal_hash = seal_hash or str(sd.get("seal_hash") or sd.get("sha256") or "")[:16]
             except Exception:
                 pass
         out[cid] = {
@@ -2101,6 +2123,9 @@ def list_disk_carts() -> dict[str, dict[str, Any]]:
             "size_kb": round(st.st_size / 1024.0, 1),
             "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "manifest_count": count,
+            "sealed": sealed,
+            "sealed_at": sealed_at,
+            "seal_hash": seal_hash,
         }
     return out
 
@@ -2171,9 +2196,14 @@ def read_cart_passages_direct(cart_id: str, limit: int = 30, offset: int = 0) ->
                         "reasoning": m.get("reasoning", ""),
                     }
                 )
+            disk_meta = list_disk_carts().get(cart_id) or {}
+            is_sealed = bool(disk_meta.get("sealed")) or ("sealed" in data.files) or ("seal_hash" in data.files)
             res = {
                 "cart_id": cart_id,
                 "exists": True,
+                "sealed": is_sealed,
+                "sealed_at": disk_meta.get("sealed_at", ""),
+                "seal_hash": disk_meta.get("seal_hash", ""),
                 "total": total,
                 "offset": offset,
                 "limit": limit,
@@ -2513,9 +2543,38 @@ def _execute_bay_flight(
                 append_flight_log(bay_id, "MEMBOX_READ", f"Independent specialist preflight ({bay_id}, own prior={len(own_p)}c)")
         elif role == "researcher" and "rss_wire" in bay_tools and not is_chat_reply:
             eff_wire_tid = eff_tid or "ai-newsroom"
-            update_bay_fields(bay_id, ticker="Fetching team RSS Wire + checking published archive...")
+            update_bay_fields(bay_id, ticker="Fetching team RSS Wire + deduplicating seen stories...")
             q_hint = "AI LLM agent"
-            headlines = fetch_live_ai_headlines(q_hint, limit=18, team_id=eff_wire_tid)
+            headlines = fetch_live_ai_headlines(q_hint, limit=24, team_id=eff_wire_tid)
+            # Autopilot / multi-pass RSS dedup: prioritize unseen URLs so Pass 2 & Pass 3 pick brand-new stories!
+            is_autopilot_pass = "[AUTOPILOT PASS" in (mission or "")
+            try:
+                with _DB_LOCK, get_db() as conn:
+                    seen_set = {
+                        r[0]
+                        for r in conn.execute("SELECT url FROM seen_urls WHERE team_id = ?", (eff_wire_tid,)).fetchall()
+                    }
+                unseen_hl = [h for h in headlines if h.get("url") and h["url"] not in seen_set]
+                if is_autopilot_pass and len(unseen_hl) >= 4:
+                    headlines = unseen_hl[:16]
+                elif unseen_hl:
+                    # Put unseen stories first while keeping total pool rich
+                    seen_hl = [h for h in headlines if h not in unseen_hl]
+                    headlines = (unseen_hl + seen_hl)[:18]
+                else:
+                    headlines = headlines[:18]
+                # Record the top 4 prioritized stories so the next Autopilot pass skips them cleanly!
+                now_seen = utc_now()
+                with _DB_LOCK, get_db() as conn:
+                    for h in headlines[:4]:
+                        if h.get("url"):
+                            conn.execute(
+                                "INSERT OR IGNORE INTO seen_urls (team_id, url, first_seen_at) VALUES (?, ?, ?)",
+                                (eff_wire_tid, h["url"], now_seen),
+                            )
+                    conn.commit()
+            except Exception:
+                headlines = headlines[:18]
             src_names = sorted({h.get("source", "Wire") for h in headlines})
             hl_text = "\n".join(
                 f"- [{h.get('source', 'Wire')}] {h['title']} | {h['url']} ({h['created_at']}"
@@ -3858,6 +3917,8 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             "updated_at": b["updated_at"],
             "cart_exists": cart_exists,
             "cart_mounted": bool(m_info),
+            "cart_sealed": bool(d_info.get("sealed")) if d_info else False,
+            "cart_sealed_at": (d_info.get("sealed_at") or "") if d_info else "",
             "n_patterns": n_patterns,
             "lock_holder": m_info["lock_holder"] if m_info else "(unmounted)",
             "size_kb": d_info["size_kb"] if d_info else 0.0,
@@ -3976,9 +4037,23 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             if cm not in all_models:
                 all_models.append(cm)
 
+    all_carts_list = []
+    for cid in sorted(set(disk_carts.keys()) | set(pool.keys())):
+        dm = disk_carts.get(cid) or {}
+        pm = pool.get(cid) or {}
+        all_carts_list.append({
+            "cart_id": cid,
+            "mounted": bool(pm),
+            "n_patterns": pm.get("n_patterns") if pm else (dm.get("manifest_count") or 0),
+            "size_kb": dm.get("size_kb", 0.0),
+            "sealed": bool(dm.get("sealed")),
+            "sealed_at": dm.get("sealed_at", ""),
+            "seal_hash": dm.get("seal_hash", ""),
+        })
+
     return {
         "server_time": utc_now(),
-        "version": "0.6.2",
+        "version": "0.6.3",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -3988,6 +4063,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
         "global_hold": _GLOBAL_HOLD.is_set(),
         "fuel_presets": FUEL_PRESETS,
         "all_pilot_tools": list(ALL_PILOT_TOOLS),
+        "all_carts": all_carts_list,
         "ollama_models": all_models,
         "cf_models": CF_MODELS,
         "cf_neurons": get_daily_neuron_usage(),
@@ -4188,7 +4264,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat":
@@ -5098,6 +5174,11 @@ class MemportHandler(BaseHTTPRequestHandler):
             if "model" in updates and not updates["model"].startswith("external/"):
                 updates["agent_id"] = f"{_model_slug(updates['model'])}/{bay_id}"
             update_bay_fields(bay_id, **updates)
+            if "cart_id" in updates and updates["cart_id"]:
+                try:
+                    BRIDGE.ensure_mounted(updates["cart_id"])
+                except Exception:
+                    pass
             append_flight_log(bay_id, "CONFIG", f"Updated bay config: {updates}")
             self._send_json({"ok": True, "bay_id": bay_id, "updated": updates})
             return
