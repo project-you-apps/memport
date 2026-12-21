@@ -47,7 +47,8 @@
 ---
 
 ## 4. Deep Membot Cognitive Memory Loop (Hot Stack & Anti-Bloat)
-- [ ] **Native Membot Top-5 Hot Stack Preflight (`seat_hot_stack` / `firm_hot_stack`)** — Once ready in Membot core, every bay browses its Top-5 Hot Stack working-memory pointers (~150–250 tokens) on launch before deciding what to search.
+- [ ] **Native Membot `seat_hot_stack` & `firm_hot_stack` Wiring** — Wire Membot `8250`'s live `seat_hot_stack(top_k)` (per-agent attention) and `firm_hot_stack(top_k)` (org-wide roll-up ranked by distinct seats first) directly into Memport's preflight & `Hot Stack` tab instead of Memport's local SQLite hot-stack table alone.
+- [ ] **Per-Bay "Memory Aperture" Control (`Laser / Balanced / Deep Dive`)** — Editable recall breadth right beside Fuel in every Floating Palette (`Laser`: `top_k=3 / hot=5` to keep local 8B/14B VRAM & RAM lean; `Balanced`: `top_k=6 / hot=8`; `Deep Dive`: `top_k=12 / hot=15` for large-context Analysts & PI Synthesizers).
 - [x] **Targeted `membox_search` Episodic Recall at Preflight** *(Shipped in v0.6!)* — Automatically runs semantic `membox_search` (`top_k=3`) matched to incoming cues at preflight alongside latest passages (and touches Hot Stack) so growing carts stay crisp without prompt bloat.
 - [x] **Membot "Why Note" Surfaced Everywhere** *(Shipped in v0.6!)* — Hydrates and displays each passage's `reasoning` (*Why Note*) alongside `agent_id`, score, and tags inside structured Semantic Search Cards, Cart Inspector, and upstream agent context blocks.
 - [ ] **Long-Term Cart Consolidation & Subcarts** — Periodic archiving/rollup of older cycles (`subcart_create` / `federate_consolidate`) so active carts stay crisp over months of use.
@@ -92,6 +93,7 @@
 ---
 
 ## 8. Andy's Scratchpad (Drop Any New Ideas Here!)
-- [ ] *(All Dec 17 items — `(a)–(f1)`, Connectors, Tooltips, and Help System/Expanded Tutorial — have been folded cleanly into Sections 1, 3, and 6 above. Drop your next batch of ideas right here anytime!)*
+- [ ] **Bounded Autonomous "Work & Play" Self-Prompting Loop (Idle Exploration)** *(Andy's Dec 21 idea!)* — Scheduled idle exploration loop where an agent can surf/research topics of interest into an Idea Cart while Andy is away, then act on bounded self-generated follow-up prompts — strictly guarded through Membraine `8300` prompt-injection scanning (never feeding raw external web text straight into an imperative prompt) + `🚦 Hold at Gate` for any external side effects.
+- [ ] *(All earlier Dec 17 items — `(a)–(f1)`, Connectors, Tooltips, and Help System/Expanded Tutorial — have been folded cleanly into Sections 1, 3, and 6 above. Drop your next batch of ideas right here anytime!)*
  
  
