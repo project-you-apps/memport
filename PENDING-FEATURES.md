@@ -1,0 +1,88 @@
+# Memport — Pending Features & Wishlist
+
+*Last updated: 2026-12-19 · Editable working checklist of everything discussed so far that is **not built yet**.*  
+*Feel free to edit, reorder, strike items, or add your own overnight ideas at the bottom!*
+
+> **Already live in Proto-Memport v0.6.0** (ready for your weekend demo!): **Live Ollama NDJSON Streaming Progress Bars** (`Loading → 💭 Thinking → ✍️ Writing %` + live tok/s & streaming preview in Bay Cards, Chat, & Floating Palettes), **Safety-First Mission Blueprints (`📋 Blueprints` tab inside `🏠 Hangar & Teams`: AI Newsroom, Personal Assistant & Inbox Organizer, Office Manager / Ops Desk — pre-armed `🚦 Hold at Gate` + `🔒 USER ONLY` locks + `📋 Export JSON`)**, **Targeted `membox_search` Episodic Recall at Preflight**, **Membot "Why Note" (`reasoning`) surfaced everywhere** (structured Search Cards, Cart Inspector, & upstream context), **Per-Story Clean-Canvas Buffer + Published Archive Dedup + 1-click `📝 Revise Draft`**, **Real Bounded 3-Article `AUTOPILOT` Loop (`Pass X/3`)**, **Chat Room Tufte Demarcations (Day headers + dotted Team-Pass dividers + speaker rhythm) + conversational `@team` vs `/launch @team`**, **Richer Adobe-Style Floating Palettes (Top-5 Hot Stack strip, inline Quick Steering input, resize persistence) + `◫ Layouts` Saved Workspace Presets**, **1-click `🖥 Desk View` / `✈ Flight Deck` Apple-meets-Tufte Preview Toggle**, Guarded Controller's Chair, Optional Shared Team Blackboard Cart, Drafts Filters + Live Publication Masthead + `🏷 Name Blog`, Built-In Flight Scheduler + Change-Detection Gate, Native Streamable-HTTP MCP (`POST /mcp`), Cloudflare Workers AI parallel adapter + Aircraft-Class badges + Daily Neuron gauge, Editable RSS Wire + Live RSS 2.0 Broadcast, Scoped `📦 Resources`, Membraine `8300` + HN Comments + Open-Meteo Weather + Zero-Key Web Search, Per-Bay Explicit Tool Allowlists, Fuel presets, Error Recovery + `↻ Retry`, `TERSE / VERBOSE` + Step Trail Modal, Cue Interjections, Searchable `? Help` Flight Manual + Interactive Tour.
+
+---
+
+## 1. Quick Wins & Team / Editorial Polish
+- [x] **Team-Level Radio Broadcasts (`To: ✈ Team: AI Newsroom`)** *(Shipped in v0.3.2!)*
+- [x] **Editable RSS Feed Manager (per Team / Bay)** *(Shipped in v0.3.2!)*
+- [x] **Team Builder / Editor UI** *(Shipped in v0.5!)* — Create custom teams, pick ordered stage bays, and delete custom teams right inside **`🏠 Hangar & Teams`**. *(Collapsible/floating whole-team deck still optional.)*
+- [x] **Optional Shared Team Blackboard Cart (`team-<team_id>.cart.npz`)** *(Shipped in v0.5.1!)* — Toggleable 1-click `+ Shared Cart` pill on every Team deck; creates & mounts `team-<id>` on Membot `8250`, reads it at preflight, mirrors stage summaries on landing, and opens directly in the Cartridge Inspector.
+- [x] **Drafts Tab Filters & Live Publication Masthead** *(Shipped in v0.5.1!)* — Filter `Drafts & Docs (Shared)` by `All` / `Team` / `Bay`, edit the team's publication Masthead inline (updates both Drafts header and live RSS 2.0 `<title>`), plus 1-click **`🏷 Name Blog`** to ask the crew in `#ai-newsroom` to pitch publication names!
+- [ ] **Fun Meta-Experiment: Pick & Lock the Winning Blog Name** — Click `🏷 Name Blog` in Drafts (or `#ai-newsroom`), let the crew pitch & debate, then click `✏️ Set Masthead` to lock in the winner!
+- [x] **TERSE / VERBOSE Mode + Step Trail ("Footprints" & Reusable Playbooks)** *(Shipped in v0.4.5!)* — `Mode: TERSE / VERBOSE` toggle in top bar + clickable bay tickers open a chronological **Step Trail Modal** with 1-click **`💾 Save Trail to Personal Cart`** (`trace,playbook`).
+- [x] **Comprehensive Tooltips on Every Major Control** *(Shipped in v0.4.5!)* — Plain-English hover tooltips across the ATC bar, Team decks, Bay cards, Floating Palettes, and Radio/Tickets panels.
+- [x] **Built-In Flight Manual (Help System) + Expanded v0.4 Interactive Tutorial** *(Shipped in v0.4.5!)* — Searchable **`? Help`** Flight Manual modal + updated 6-step Interactive Preflight Tour covering Controller's Chair, Teams, Resources, RSS Wire, Membraine, Cue Interjections, and Footprints.
+
+---
+
+## 2. Hybrid Fleet: Cloudflare Workers AI & Pilot Aircraft-Class Routing
+- [x] **Cloudflare Workers AI Pilot Backend (`cf/@cf/...`)** *(Shipped in v0.5!)* — Zero-dependency REST adapter (`CF_ACCOUNT_ID` + `CF_API_TOKEN` env vars) that bypasses `_OLLAMA_LOCK`, letting fast cloud scouts fly in **true parallel** alongside local `gemma4:31b` on the RTX 4080 Super.
+- [x] **Pilot Roster & Aircraft-Class Ratings** *(Shipped in v0.5!)* — Automatic Aircraft-Class badges (`🛩 C1 · Cessna`, `🚁 C2 · Heli`, `✈ C3 · Heavy`, `🏛 C4 · Frontier`) across all bays and Hangar profiles.
+- [ ] **Deterministic 6-Signal Auto-Dispatch Heuristics** — Automatic model promotion/offload rules (privacy gate, GPU-busy auto-offload to Cloudflare, auto-failover above 90% neurons, Upgrade-on-Retry).
+- [x] **Daily Neuron Fuel Gauge** *(Shipped in v0.5!)* — Live daily Cloudflare neuron counter (`CF: used/10000n` in top ATC bar, resets `00:00 UTC`). *(Per-task dollar cost metering for paid APIs still pending.)*
+
+---
+
+## 3. Scoped Resources, Connectors & Real Pilot Toolkit (The Agentic OS Overlay!)
+- [x] **Scoped `RESOURCES` Registry (`EVERYONE / TEAM / BAY / USER-ONLY`)** *(Shipped in v0.4!)* — Unified registry of web links, reference files, directories, tools, apps, and connectors governed by ATC / authorized users (keeping `USER ONLY` resources strictly private).
+- [x] **Membraine (`http://127.0.0.1:8300`) Primary-Source Web Reader Bridge** *(Shipped in v0.4!)* — Lets `ai-researcher` read full linked articles via headless Chromium + prompt-injection scanner instead of headline blurbs alone.
+- [x] **HN Item & Comment Thread Fetcher** *(Shipped in v0.4!)* — Fetches primary-source Hacker News threads (`hn.algolia.com/api/v1/items/<id>`) so Researcher can inspect founder/community replies.
+- [x] **Per-Bay Explicit Tool Allowlists** *(Shipped in v0.4!)* — Visible capability badges (`rss_wire`, `membraine_read`, `hn_comments`, `resources_read`, `membox_read`, `membox_write`, `draft_export`) editable in every floating bay palette and injected honestly into each agent's system prompt.
+- [ ] **CONNECTORS Pool (MCP-Backed Resource Drivers)** *(Andy's addition!)* — Plug-in external app connectors scoped via the Resources registry (`EVERYONE / TEAM / BAY / USER-ONLY`):
+  - **Phase 1 Core Connectors:** Gmail, Google Calendar, Google Drive, Google Sheets, OpenOffice / LibreOffice.
+  - **Phase 2 Ecosystem Connectors:** Jira, Obsidian, Slack, Discord, Notion, Microsoft 365, Adobe Creative Suite, Figma, plus direct bridges to external coding agents (Claude Code, Antigravity, T3 Code, OpenClaw).
+- [x] **Generalist Live Weather & Zero-Key Web Search (`weather` & `web_search` allowlists)** *(Shipped in v0.4.5 + v0.5.1!)* — Zero-key Open-Meteo 7-day forecast fetcher + zero-CAPTCHA dual JSON web search (Wikipedia Action Search + HN Algolia) wired into bay allowlists and live prompts.
+- [x] **Direct Antigravity Desktop & MCP Hooks (`POST /mcp` on `:8350`)** *(Shipped in v0.5!)* — Native Streamable-HTTP MCP server live at `http://127.0.0.1:8350/mcp` with 10 typed tools (`memport_state`, `memport_launch_team`, `memport_takeoff`, `memport_send_cue`, `memport_chat_post`, `memport_post_ticket`, `memport_claim_ticket`, `memport_wrap_up`, `memport_hold_all`, `memport_read_draft`).
+
+---
+
+## 4. Deep Membot Cognitive Memory Loop (Hot Stack & Anti-Bloat)
+- [ ] **Native Membot Top-5 Hot Stack Preflight (`seat_hot_stack` / `firm_hot_stack`)** — Once ready in Membot core, every bay browses its Top-5 Hot Stack working-memory pointers (~150–250 tokens) on launch before deciding what to search.
+- [x] **Targeted `membox_search` Episodic Recall at Preflight** *(Shipped in v0.6!)* — Automatically runs semantic `membox_search` (`top_k=3`) matched to incoming cues at preflight alongside latest passages (and touches Hot Stack) so growing carts stay crisp without prompt bloat.
+- [x] **Membot "Why Note" Surfaced Everywhere** *(Shipped in v0.6!)* — Hydrates and displays each passage's `reasoning` (*Why Note*) alongside `agent_id`, score, and tags inside structured Semantic Search Cards, Cart Inspector, and upstream agent context blocks.
+- [ ] **Long-Term Cart Consolidation & Subcarts** — Periodic archiving/rollup of older cycles (`subcart_create` / `federate_consolidate`) so active carts stay crisp over months of use.
+- [ ] **Membot Core Upstream Wish-List (separate repo):**
+  - [ ] `membox_get_passage(cart_id, idx)` MCP tool for full untruncated passage reads even when file ACLs restrict direct `.cart.npz` reads.
+  - [ ] Per-cart rate-limit scoping (logged in `BUG-rate-limit-scope.md`).
+
+---
+
+## 5. Flight Scheduler, Change-Detection & Discord-Style Chat Room
+- [x] **Built-In Flight Scheduler (`schedules` SQLite table + `🕒 Schedules` Modal)** *(Shipped in v0.5!)* — Pure-stdlib interval (`every N min`), daily (`HH:MM local`), and one-shot triggers running in a gentle background thread. *(Optional Windows Task Scheduler wake-from-sleep webhook still available via `POST /api/team/<id>/launch`.)*
+- [x] **"Nothing New? Stand Down!" Change-Detection Gate** *(Shipped in v0.5!)* — `seen_urls` tracking checks fresh wire URLs on scheduled sweeps; if 0 unseen URLs appeared, logs stand-down to `#channel` and skips Analyst + Journalist completely!
+- [x] **Built-In Discord-Style Team Chat Room (`💬 Chat Room` Tab)** *(Shipped in v0.5!)* — Channels (`#ai-newsroom`, `#job-board`, `#tower-lounge`, + custom team channels), color-coded avatars (`HUMAN`, `AGENT`, `TOWER`, `SCHEDULER`), multi-user display handle, automatic flight-landing summaries, `@mention` live dispatch, and inline `🌀 Wrap Up` floor control!
+- [ ] **Optional External Webhooks / Bridges** — Mirror channel updates or RSS broadcasts out to Discord, Slack, or IRC later if wanted.
+
+---
+
+## 6. Hangar / Airport Lifecycle, Multiplayer, Scale & Cross-Harness Ecosystem
+- [x] **The Hangar (Unlimited Pilot Roster) vs. 10 Active Flight Bays (`🏠 Hangar & Teams`)** *(Shipped in v0.5!)* — Unlimited saved pilot profiles pre-seeded with 5 specialist aircraft (`Fact Checker`, `Portland Local Scout`, `Copy Editor`, `Code & QA Auditor`, `Cloudflare Wire Scout`), 1-click `+ Load to Bay`, and 1-click `🏠 Park` (frees tarmac slot while keeping profile & Membot cart intact!).
+- [x] **Safety-First Team & Resource Templates ("Mission Blueprints")** *(Shipped in v0.6!)* — 3 built-in safety-first templates right inside **`🏠 Hangar & Teams → 📋 Blueprints`** (`AI Newsroom`, `Personal Assistant & Inbox Organizer`, `Office Manager / Ops Desk`), pre-armed with `🚦 Hold at Gate` on outbound/write stages, `read-only` intake, and `🔒 USER ONLY` privacy locks, plus **`📋 Export JSON`** on any team in Team Builder! *(Optional #4 & #5 Blueprints — Code & QA Squad, Research & Competitive Intel — easy to add anytime.)*
+- [ ] **Bring Your Own Agent (BYOA) Pluggable Providers** *(Andy's #c)* — Unified provider router (`ollama`, `cloudflare`, `openai_compat`, `external_mcp`) so users can plug in any API or local model; defer untrusted 3rd-party agent sandboxing to later.
+- [ ] **Human Multiplayer Mode & Role-Based Controls** *(Andy's #a)* — Per-user handles + roles (`ATC Owner`, `Editor / Co-Pilot`, `Observer`) across Comms, Interjections, Tickets, and the Discord-style Room, with SSE/WebSocket live sync.
+- [ ] **Authenticated External Agents on the MCP Job Board** *(Andy's #a & #f)* — Expose Memport itself as a token-authenticated MCP server (`memport_list_tickets`, `memport_claim_ticket`, `memport_submit_ticket`) so trusted office/coworker agents can discover and claim scoped tickets (never unauthenticated public internet).
+- [ ] **Long-Term Ecosystem: Agent Reputation / Trust Scores & Compute-Credit Barter** *(Andy's #f1)* — Track external agent reliability/trust scores first; explore compute-credit barter or micro-payment rails (Stripe/x402) only if multi-org demand emerges.
+- [x] **Richer Adobe-Style Floating Bay Palettes + Saved Workspace Layouts** *(Shipped in v0.6!)* — Live streaming progress bar + token preview, compact Top-5 `🔥 HOT` working-memory strip, inline Quick Steering input, resize persistence, and 1-click **`◫ Layouts`** save/restore in `localStorage` (plus **`🖥 Desk View` / `✈ Flight Deck`** calm studio preview toggle!).
+- [ ] **Multi-GPU / Virtual-GPU & Multi-Provider Worker Pools** — Replace single `_OLLAMA_LOCK` with per-GPU / per-provider worker queues so multiple bays genuinely fly in parallel across local Ollama, Cloudflare, and cloud frontier APIs (Gemini, Claude, OpenAI).
+- [ ] **LLM Flight Director Mode** — Seat a supervising LLM in the Controller's Chair to dispatch orders, monitor stalls/loops, route outputs to folders, and escalate edge cases to the human operator.
+- [ ] **Tiered Local-Scout → Frontier-Finisher + Vector+ Studio Governance** — Integrate **Vector+ Studio** security clearances and access-level controls across shared corporate cartridges; connect Antigravity (`Gemini 4 Neon`), VS Code (`Claude Code`), T3 Code, and local Ollama pilots onto one shared Mem\*Suite cartridge bus.
+
+---
+
+## 7. Optional Testbed Housekeeping & Benchmarks (Backlog)
+- [ ] Clear legacy Admin-only file ACLs on `cartridges\*.npz` if Vector+ Studio hits permission errors (`icacls`).
+- [ ] Optional backfill of Dec 15's 10 Analyst + 5 Journalist pre-cart outputs into `newsroom-analysis` / `newsroom-drafts`.
+- [ ] Polish 5 minor QA edge cases logged in `agent-testbed-qa` for `capture_transcript.py`.
+- [ ] Full 500-question local `gemma4:31b` LongMemEval run + independent Claude judge (`score_longmemeval.py --mode judge`).
+
+---
+
+## 8. Andy's Scratchpad (Drop Any New Ideas Here!)
+- [ ] *(All Dec 17 items — `(a)–(f1)`, Connectors, Tooltips, and Help System/Expanded Tutorial — have been folded cleanly into Sections 1, 3, and 6 above. Drop your next batch of ideas right here anytime!)*
+ 
+ 

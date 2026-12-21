@@ -1,0 +1,4 @@
+# Memport runs with ZERO required third-party packages (Python 3.10+ stdlib only!).
+# Install these optional packages for enhanced local Cartridge inspection and Markdown rendering:
+numpy>=1.26
+markdown>=3.6

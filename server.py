@@ -1,0 +1,5443 @@
+#!/usr/bin/env python3
+"""Proto-Memport v0.2: Live Local-Pilot Air Traffic Control & Managing Editor Deck.
+
+Zero external dependencies (Python 3 stdlib + optional numpy for direct read-only
+.cart.npz inspection).
+
+Port: http://127.0.0.1:8350 (default)
+Connects to:
+  - Membot testbed MCP server: http://127.0.0.1:8250/mcp
+  - Local Ollama server:       http://127.0.0.1:11434
+
+v0.2 capabilities:
+  - Live Local Ollama Pilots (defaults to gemma4:latest, per-bay selectable model,
+    single-GPU queue lock with HOLDING_GPU status + breather cooldown so concurrent
+    takeoffs never thrash VRAM or trip the UPS)
+  - Full Bay Lifecycle: [+ Dock Agent], [Take Off], [Land], [Clear Bay], per-bay
+    model selector, capabilities, and optional Auto-Claim toggle
+  - Atomic Job Tickets (OPEN -> CLAIMED -> DONE) so agents or humans can post tasks
+    and idle matching/generalist bays can self-claim and fulfill them
+  - Intra-Agent Comms & Steering Bus ([Encourage], [Elaborate], [Order], [Question],
+    [Reply], [Handoff]) with red/yellow/green/blue priority + Ack/Resolve
+  - Real Newsroom flight tools: live HN Algolia AI headlines for Researcher, upstream
+    Membox context reads for Analyst/Journalist, attributed Membox imprints, and
+    automatic .md + .email.html draft export for Journalist
+  - Per-bay live Flight Log + Antigravity transcript tailer + Cart/Hot-Stack inspector
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+import html
+import http.client
+import io
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+import xml.etree.ElementTree as ET
+
+try:
+    import numpy as np  # type: ignore
+except ImportError:
+    np = None
+
+
+HERE = Path(__file__).resolve().parent
+_HAS_PARENT_CARTS = (HERE.parent / "cartridges").exists()
+TESTBED_DIR = Path(os.environ["MEMPORT_WORKSPACE_DIR"]).resolve() if os.environ.get("MEMPORT_WORKSPACE_DIR") else (HERE.parent if _HAS_PARENT_CARTS else HERE)
+CARTRIDGES_DIR = Path(os.environ["MEMPORT_CARTRIDGES_DIR"]).resolve() if os.environ.get("MEMPORT_CARTRIDGES_DIR") else (HERE.parent / "cartridges" if _HAS_PARENT_CARTS else HERE / "cartridges")
+DRAFTS_DIR = Path(os.environ["MEMPORT_DRAFTS_DIR"]).resolve() if os.environ.get("MEMPORT_DRAFTS_DIR") else (HERE / "drafts")
+DB_PATH = Path(os.environ["MEMPORT_DB_PATH"]).resolve() if os.environ.get("MEMPORT_DB_PATH") else (HERE / "memport_bus.db")
+BRAIN_DIR = Path(os.environ["MEMPORT_BRAIN_DIR"]).resolve() if os.environ.get("MEMPORT_BRAIN_DIR") else (Path.home() / ".gemini" / "antigravity" / "brain")
+MD_TO_EMAIL = Path(os.environ["MEMPORT_MD_TO_EMAIL"]).resolve() if os.environ.get("MEMPORT_MD_TO_EMAIL") else None
+
+DEFAULT_PORT = int(os.environ.get("MEMPORT_PORT", "8350"))
+DEFAULT_MEMBOT_URL = os.environ.get("MEMPORT_MEMBOT_URL", "http://127.0.0.1:8250/mcp")
+DEFAULT_MEMBRAINE_URL = os.environ.get("MEMPORT_MEMBRAINE_URL", "http://127.0.0.1:8300/sse")
+DEFAULT_OLLAMA_URL = os.environ.get("MEMPORT_OLLAMA_URL", "http://127.0.0.1:11434")
+DEFAULT_MODEL = os.environ.get("MEMPORT_DEFAULT_MODEL", "gemma4:latest")
+GPU_COOLDOWN_SECONDS = 3.0
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+VALID_RESOURCE_SCOPES = ("everyone", "team", "bay", "user")
+VALID_RESOURCE_KINDS = ("url", "file", "dir", "tool", "connector", "note")
+ALL_PILOT_TOOLS = ("rss_wire", "web_search", "paper_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write", "draft_export")
+DEFAULT_TOOLS_BY_ROLE: dict[str, list[str]] = {
+    "researcher": ["rss_wire", "web_search", "paper_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write"],
+    "analyst": ["resources_read", "membox_read", "membox_write"],
+    "journalist": ["resources_read", "membox_read", "membox_write", "draft_export"],
+    "generalist": ["web_search", "weather", "resources_read", "membox_read", "membox_write"],
+}
+
+VALID_CONDITIONS = ("red", "yellow", "green", "blue")
+CONDITION_RANK = {"red": 0, "yellow": 1, "green": 2, "blue": 3}
+
+VALID_TEAM_MODES = ("manual", "auto", "autopilot")
+FUEL_PRESETS: dict[str, int] = {
+    "brief": 640,
+    "standard": 1536,
+    "feature": 3072,
+}
+
+DEFAULT_TEAMS = [
+    {
+        "team_id": "ai-newsroom",
+        "label": "AI Newsroom",
+        "description": "Researcher → Analyst → Journalist editorial relay over shared Membot cartridges",
+        "mode": "auto",
+        "stage_order": ["ai-researcher", "ai-analyst", "ai-journalist"],
+        "max_followups": 2,
+    }
+]
+
+# Safety-First Mission Blueprints (Starter Team + Scoped Resource Templates)
+# Always err toward safety: pre-armed Hold at Gate on outbound/write stages, read-only intake, USER-ONLY private locks!
+MISSION_BLUEPRINTS: list[dict[str, Any]] = [
+    {
+        "blueprint_id": "ai-newsroom",
+        "label": "AI Newsroom",
+        "icon": "📰",
+        "safety_note": "Read-only web/RSS intake; local Markdown drafts + optional RSS broadcast.",
+        "description": "Flagship 3-stage editorial relay (Researcher → Analyst → Journalist) with live RSS wire, Membraine primary-source reader, and Masthead.",
+        "team_id": "ai-newsroom",
+        "mode": "auto",
+        "max_followups": 2,
+        "shared_cart_id": "",
+        "pilots": [
+            {"bay_id": "ai-researcher", "label": "AI News Researcher", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "newsroom-research", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["rss_wire", "web_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "ai-analyst", "label": "Industry Analyst", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "newsroom-analysis", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "ai-journalist", "label": "Blogger / Journalist", "role": "journalist", "model": "gemma4:latest", "cart_id": "newsroom-drafts", "fuel_preset": "feature", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "ai-newsroom", "kind": "file", "label": "Memport Living Roadmap", "uri": "MEMPORT-ROADMAP.md", "notes": "Shared editorial & product reference"},
+        ],
+    },
+    {
+        "blueprint_id": "personal-assistant",
+        "label": "Personal Assistant & Inbox Organizer",
+        "icon": "📬",
+        "safety_note": "SAFETY FIRST: Read-only inbox triage, 🔒 USER-ONLY private rules, and 🚦 Hold at Gate PRE-ARMED before Reply Drafter!",
+        "description": "Organizes daily priorities and drafts replies while pausing at a mandatory Hold at Gate before any outbound message.",
+        "team_id": "personal-assistant",
+        "mode": "auto",
+        "max_followups": 1,
+        "shared_cart_id": "team-personal-assistant",
+        "pilots": [
+            {"bay_id": "inbox-triager", "label": "Inbox Triager", "role": "researcher", "model": "qwen2.5:7b", "cart_id": "pa-triage", "fuel_preset": "brief", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "day-planner", "label": "Daily Priority Planner", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "pa-planner", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["weather", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "reply-drafter", "label": "Reply Drafter (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "pa-drafts", "fuel_preset": "standard", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "personal-assistant", "kind": "connector", "label": "Gmail Connector (Read-Only Triage)", "uri": "connector://gmail?mode=readonly", "notes": "Placeholder connector — read-only inbox triage until explicitly authorized"},
+            {"scope_type": "team", "scope_id": "personal-assistant", "kind": "connector", "label": "Google Calendar Connector", "uri": "connector://gcal?mode=readonly", "notes": "Placeholder connector — read daily schedule & conflicts"},
+            {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Personal VIP & Tone Preferences", "uri": "local://pa-private-preferences", "notes": "🔒 USER ONLY by default — keep private until you explicitly scope to Team"},
+        ],
+    },
+    {
+        "blueprint_id": "office-manager",
+        "label": "Office Manager / Ops Desk",
+        "icon": "🗂",
+        "safety_note": "SAFETY FIRST: Shared Ops Blackboard, scoped Drive/Sheets/OpenOffice slots, and 🚦 Hold at Gate PRE-ARMED on Status Reporter!",
+        "description": "Claims incoming office/ops Job Tickets, organizes docs & spreadsheets, and prepares gated executive status rollups.",
+        "team_id": "office-manager",
+        "mode": "auto",
+        "max_followups": 1,
+        "shared_cart_id": "team-office-manager",
+        "pilots": [
+            {"bay_id": "ops-intake", "label": "Ops Intake Clerk", "role": "generalist", "model": "qwen2.5:7b", "cart_id": "ops-intake", "fuel_preset": "brief", "hold_gate": False, "auto_claim": True, "tools": ["web_search", "weather", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "docs-clerk", "label": "Docs & Sheets Coordinator", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "ops-docs", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "ops-reporter", "label": "Status Reporter (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "ops-reports", "fuel_preset": "standard", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "office-manager", "kind": "connector", "label": "Google Drive / Sheets Connector", "uri": "connector://gdrive-sheets", "notes": "Placeholder connector for shared ops trackers & docs"},
+            {"scope_type": "team", "scope_id": "office-manager", "kind": "connector", "label": "OpenOffice / LibreOffice Workspace", "uri": "connector://openoffice-local", "notes": "Local document & spreadsheet bridge"},
+            {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Ops Approval Thresholds", "uri": "local://ops-approval-rules", "notes": "🔒 USER ONLY by default — financial/vendor approval guardrails"},
+        ],
+    },
+    {
+        "blueprint_id": "repo-cartographer",
+        "label": "Repo Cartographer & Tribal-Memory Builder",
+        "icon": "🧭",
+        "safety_note": "SAFETY FIRST: Read-only codebase exploration, persistent repo-memory cart with Why Notes, and 🚦 Hold at Gate ARMED before ADR/Doc export!",
+        "description": "Maps unfamiliar repositories into permanent Membot tribal memory (architecture notes, edge-case gotchas, and Why Notes) reusable across Antigravity, Claude Code, and local models.",
+        "team_id": "repo-cartographer",
+        "mode": "auto",
+        "max_followups": 2,
+        "shared_cart_id": "team-repo-memory",
+        "pilots": [
+            {"bay_id": "code-scout", "label": "Codebase Scout", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "repo-scout", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "arch-analyst", "label": "Architecture & Gotcha Analyst", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "repo-arch", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "adr-writer", "label": "ADR & Onboarding Writer (Gated)", "role": "journalist", "model": "gemma4:latest", "cart_id": "repo-docs", "fuel_preset": "feature", "hold_gate": True, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "repo-cartographer", "kind": "dir", "label": "Target Codebase Directory", "uri": "memport-proto/", "notes": "Point this scoped resource at whichever repo you want the crew to map"},
+            {"scope_type": "user", "scope_id": "managing-editor", "kind": "note", "label": "Private Security / Secret Handling Rules", "uri": "local://repo-security-rules", "notes": "🔒 USER ONLY by default — never expose tokens or secrets to worker prompts"},
+        ],
+    },
+    {
+        "blueprint_id": "tech-scout-cc",
+        "label": "Tech Radar → Concept Cluster Builder",
+        "icon": "🧠",
+        "safety_note": "Read-only ArXiv / HN / Web scouting via Membraine prompt-injection scanner; distills findings into a permanent searchable Concept Cluster cart!",
+        "description": "Tracks papers, GitHub repos, and HN threads, fact-checks benchmarks via primary sources, and synthesizes durable Concept Cluster notes for future coding & research sessions.",
+        "team_id": "tech-scout-cc",
+        "mode": "auto",
+        "max_followups": 2,
+        "shared_cart_id": "cc-tech-radar",
+        "pilots": [
+            {"bay_id": "radar-scout", "label": "ArXiv / HN / Web Scout", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "radar-leads", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["rss_wire", "web_search", "membraine_read", "hn_comments", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "claim-verifier", "label": "Benchmark & Claim Fact-Checker", "role": "analyst", "model": "qwen2.5:14b", "cart_id": "radar-verified", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["membraine_read", "hn_comments", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "cc-synthesizer", "label": "Concept Cluster Synthesizer", "role": "journalist", "model": "gemma4:latest", "cart_id": "cc-tech-radar", "fuel_preset": "feature", "hold_gate": False, "auto_claim": False, "tools": ["resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "tech-scout-cc", "kind": "url", "label": "Hacker News Frontpage", "uri": "https://news.ycombinator.com/", "notes": "Primary developer & AI engineering discussion wire"},
+            {"scope_type": "team", "scope_id": "tech-scout-cc", "kind": "note", "label": "Concept Cluster Format Guide", "uri": "local://cc-format-guide", "notes": "Structure each finding as an atomic CC-XX note with exact URLs and Why Notes"},
+        ],
+    },
+    {
+        "blueprint_id": "polymath-lab",
+        "label": "Polymath Research Colloquium (6-Agent Seminar)",
+        "icon": "🔬",
+        "safety_note": "RIGOR FIRST: Independent Round-1 position memos (anti-groupthink), live arXiv + OpenAlex citation grounding, and 🚦 Hold at Gate ARMED before PI Abstract Synthesis!",
+        "description": "5 domain scientists (Linguistics, AI/ML, Physics, Mathematics, Music Theory) independently stress-test a unifying hypothesis using real arXiv/OpenAlex literature, then a Project Manager / PI synthesizes a working paper abstract + falsifiability tests.",
+        "team_id": "polymath-lab",
+        "mode": "auto",
+        "max_followups": 1,
+        "shared_cart_id": "team-polymath-lab",
+        "pilots": [
+            {"bay_id": "poly-linguist", "label": "Linguistics Specialist", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "poly-linguist", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["paper_search", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "poly-aiml", "label": "AI / ML Specialist", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "poly-aiml", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["paper_search", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "poly-physicist", "label": "Physics Specialist", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "poly-physicist", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["paper_search", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "poly-math", "label": "Mathematics Specialist", "role": "researcher", "model": "qwen2.5:14b", "cart_id": "poly-math", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["paper_search", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "poly-music", "label": "Music Theory Specialist", "role": "researcher", "model": "gemma4:latest", "cart_id": "poly-music", "fuel_preset": "standard", "hold_gate": False, "auto_claim": False, "tools": ["paper_search", "web_search", "resources_read", "membox_read", "membox_write"]},
+            {"bay_id": "poly-pi", "label": "Project Manager / PI Synthesizer", "role": "journalist", "model": "gemma4:latest", "cart_id": "poly-abstracts", "fuel_preset": "feature", "hold_gate": True, "auto_claim": False, "tools": ["paper_search", "resources_read", "membox_read", "membox_write", "draft_export"]},
+        ],
+        "resources": [
+            {"scope_type": "team", "scope_id": "polymath-lab", "kind": "file", "label": "Seed Transcript: Hyperdimensional Embeddings (Math/Physics/Language/Music)", "uri": "docs/seed-hyperdimensional-embeddings.md", "notes": "Primary research seed framing Gauge Freedom, Smoothness vs. Exactness, and Attractor Dynamics"},
+            {"scope_type": "team", "scope_id": "polymath-lab", "kind": "note", "label": "Anti-Sycophancy & Citation Integrity Protocol", "uri": "rule://polymath/rigor-protocol", "notes": "Never act as a cheerleader. Every specialist MUST document (1) formal bridges, (2) where the analogy breaks down with counterexamples, (3) a testable prediction/morphism, and (4) ONLY verified citations from retrieved arXiv/OpenAlex literature."},
+        ],
+    },
+]
+
+DEFAULT_BAYS = [
+    {
+        "bay_id": "ai-researcher",
+        "slot": 1,
+        "label": "AI News Researcher",
+        "role": "researcher",
+        "capabilities": "research,web,general",
+        "cart_id": "newsroom-research",
+        "agent_id": "gemma4-31b/ai-researcher",
+        "model": DEFAULT_MODEL,
+        "team_id": "ai-newsroom",
+        "is_tower": 0,
+        "fuel_preset": "standard",
+        "num_predict": 1536,
+        "status": "READY",
+        "ticker": "Pilot armed (gemma4:31b) — click [Take Off] or [Launch Team]",
+    },
+    {
+        "bay_id": "ai-analyst",
+        "slot": 2,
+        "label": "Industry Analyst",
+        "role": "analyst",
+        "capabilities": "analysis,synthesis,general",
+        "cart_id": "newsroom-analysis",
+        "agent_id": "gemma4-31b/ai-analyst",
+        "model": DEFAULT_MODEL,
+        "team_id": "ai-newsroom",
+        "is_tower": 0,
+        "fuel_preset": "standard",
+        "num_predict": 1536,
+        "status": "READY",
+        "ticker": "Pilot armed (gemma4:31b) — reads newsroom-research + own cart",
+    },
+    {
+        "bay_id": "ai-journalist",
+        "slot": 3,
+        "label": "Blogger / Journalist",
+        "role": "journalist",
+        "capabilities": "writing,editorial,general",
+        "cart_id": "newsroom-drafts",
+        "agent_id": "gemma4-31b/ai-journalist",
+        "model": DEFAULT_MODEL,
+        "team_id": "ai-newsroom",
+        "is_tower": 0,
+        "fuel_preset": "feature",
+        "num_predict": 3072,
+        "status": "READY",
+        "ticker": "Pilot armed (gemma4:31b · Feature 3k) — cumulative Markdown drafts",
+    },
+    {
+        "bay_id": "mission-control",
+        "slot": 0,
+        "label": "Controller's Chair · Live Transcript",
+        "role": "control_transcript",
+        "capabilities": "atc,transcript",
+        "cart_id": "antigravity-control",
+        "agent_id": "gemini-4-neon",
+        "model": "external/antigravity",
+        "team_id": "",
+        "is_tower": 1,
+        "fuel_preset": "standard",
+        "num_predict": 1536,
+        "status": "IN_FLIGHT",
+        "ticker": "Protected ATC Tower · live Antigravity transcript stream",
+    },
+    {
+        "bay_id": "carryover-core",
+        "slot": 0,
+        "label": "Controller's Chair · Core Memory",
+        "role": "carryover",
+        "capabilities": "memory",
+        "cart_id": "antigravity-agent",
+        "agent_id": "gemini-4-neon",
+        "model": "external/antigravity",
+        "team_id": "",
+        "is_tower": 1,
+        "fuel_preset": "standard",
+        "num_predict": 1536,
+        "status": "LANDED",
+        "ticker": "Protected ATC Tower · high-signal carryovers & Memport vision",
+    },
+]
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SQLITE STATE: BAYS, COMMS, JOB TICKETS, HOT STACK, FLIGHT LOGS
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS bays (
+    bay_id         TEXT PRIMARY KEY,
+    slot           INTEGER NOT NULL DEFAULT 10,
+    label          TEXT NOT NULL,
+    role           TEXT NOT NULL DEFAULT 'generalist',
+    capabilities   TEXT NOT NULL DEFAULT 'general',
+    cart_id        TEXT NOT NULL DEFAULT '',
+    agent_id       TEXT NOT NULL DEFAULT '',
+    model          TEXT NOT NULL DEFAULT 'gemma4:latest',
+    conv_id        TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'READY',
+    ticker         TEXT NOT NULL DEFAULT '',
+    last_thought   TEXT NOT NULL DEFAULT '',
+    auto_claim     INTEGER NOT NULL DEFAULT 0,
+    runs_count     INTEGER NOT NULL DEFAULT 0,
+    last_run_sec   REAL NOT NULL DEFAULT 0.0,
+    hot_json       TEXT NOT NULL DEFAULT '[]',
+    updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS comms (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    from_agent  TEXT NOT NULL,
+    to_agent    TEXT NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'message',
+    condition   TEXT NOT NULL DEFAULT 'green',
+    text        TEXT NOT NULL,
+    ref         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'open',
+    reply_to    INTEGER,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_comms_to_status ON comms(to_agent, status, id);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_by  TEXT NOT NULL,
+    capability  TEXT NOT NULL DEFAULT 'any',
+    condition   TEXT NOT NULL DEFAULT 'green',
+    title       TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    ref         TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'open',
+    claimed_by  TEXT NOT NULL DEFAULT '',
+    result_ref  TEXT NOT NULL DEFAULT '',
+    summary     TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status, id);
+
+CREATE TABLE IF NOT EXISTS hot_stack (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bay_id      TEXT NOT NULL,
+    cart_id     TEXT NOT NULL,
+    passage_idx INTEGER NOT NULL,
+    preview     TEXT NOT NULL DEFAULT '',
+    hits        INTEGER NOT NULL DEFAULT 1,
+    last_hit_at TEXT NOT NULL,
+    UNIQUE(bay_id, cart_id, passage_idx)
+);
+
+CREATE TABLE IF NOT EXISTS flight_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bay_id      TEXT NOT NULL,
+    level       TEXT NOT NULL DEFAULT 'INFO',
+    phase       TEXT NOT NULL DEFAULT 'FLIGHT',
+    message     TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_flight_log_bay ON flight_log(bay_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS deliverables (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bay_id      TEXT NOT NULL,
+    cart_id     TEXT NOT NULL,
+    agent_id    TEXT NOT NULL DEFAULT '',
+    model       TEXT NOT NULL DEFAULT '',
+    result_ref  TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_deliverables_cart ON deliverables(cart_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS teams (
+    team_id          TEXT PRIMARY KEY,
+    label            TEXT NOT NULL,
+    description      TEXT NOT NULL DEFAULT '',
+    mode             TEXT NOT NULL DEFAULT 'auto',
+    stage_order_json TEXT NOT NULL DEFAULT '[]',
+    max_followups    INTEGER NOT NULL DEFAULT 2,
+    active_cycle_id  TEXT NOT NULL DEFAULT '',
+    cycle_hops       INTEGER NOT NULL DEFAULT 0,
+    pending_bay_id   TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'IDLE',
+    last_brief       TEXT NOT NULL DEFAULT '',
+    masthead         TEXT NOT NULL DEFAULT '',
+    shared_cart_id   TEXT NOT NULL DEFAULT '',
+    updated_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_feeds (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id     TEXT NOT NULL,
+    source      TEXT NOT NULL,
+    url         TEXT NOT NULL,
+    filter_ai   INTEGER NOT NULL DEFAULT 0,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL,
+    UNIQUE(team_id, url)
+);
+CREATE INDEX IF NOT EXISTS idx_team_feeds_team ON team_feeds(team_id, enabled);
+
+CREATE TABLE IF NOT EXISTS resources (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_type  TEXT NOT NULL DEFAULT 'everyone',
+    scope_id    TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'url',
+    label       TEXT NOT NULL,
+    uri         TEXT NOT NULL,
+    notes       TEXT NOT NULL DEFAULT '',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_resources_scope ON resources(scope_type, scope_id, enabled);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel     TEXT NOT NULL DEFAULT 'ai-newsroom',
+    sender      TEXT NOT NULL,
+    sender_kind TEXT NOT NULL DEFAULT 'human',
+    model       TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL,
+    ref         TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_channel ON chat_messages(channel, id DESC);
+
+CREATE TABLE IF NOT EXISTS hangar (
+    pilot_id       TEXT PRIMARY KEY,
+    label          TEXT NOT NULL,
+    role           TEXT NOT NULL DEFAULT 'generalist',
+    capabilities   TEXT NOT NULL DEFAULT 'general',
+    cart_id        TEXT NOT NULL DEFAULT '',
+    model          TEXT NOT NULL DEFAULT 'gemma4:31b',
+    aircraft_class TEXT NOT NULL DEFAULT 'Class 3 · Heavy',
+    fuel_preset    TEXT NOT NULL DEFAULT 'standard',
+    num_predict    INTEGER NOT NULL DEFAULT 1536,
+    tools_json     TEXT NOT NULL DEFAULT '[]',
+    description    TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id           TEXT NOT NULL,
+    label             TEXT NOT NULL,
+    schedule_type     TEXT NOT NULL DEFAULT 'interval',
+    interval_min      INTEGER NOT NULL DEFAULT 120,
+    daily_hhmm        TEXT NOT NULL DEFAULT '06:00',
+    once_at           TEXT NOT NULL DEFAULT '',
+    brief             TEXT NOT NULL DEFAULT '',
+    skip_if_unchanged INTEGER NOT NULL DEFAULT 1,
+    enabled           INTEGER NOT NULL DEFAULT 1,
+    last_run_at       TEXT NOT NULL DEFAULT '',
+    last_status       TEXT NOT NULL DEFAULT 'READY',
+    created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seen_urls (
+    team_id       TEXT NOT NULL,
+    url           TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    PRIMARY KEY (team_id, url)
+);
+
+CREATE TABLE IF NOT EXISTS neuron_usage (
+    day_utc     TEXT PRIMARY KEY,
+    neurons_est INTEGER NOT NULL DEFAULT 0,
+    calls_count INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL
+);
+"""
+
+CF_MODELS: list[str] = [
+    "cf/@cf/meta/llama-3.1-8b-instruct-fast",
+    "cf/@cf/meta/llama-3.2-3b-instruct",
+    "cf/@cf/google/gemma-3-12b-it",
+    "cf/@cf/mistralai/mistral-small-3.1-24b-instruct",
+]
+CF_DAILY_NEURON_LIMIT = 10000
+
+
+def classify_aircraft(model: str) -> dict[str, str]:
+    m = (model or "").lower()
+    if m.startswith("external/"):
+        return {"tier": "4", "icon": "🏛", "name": "Command", "badge": "C4 · Frontier"}
+    if any(k in m for k in ("3b", "7b", "8b", "fast", "mini")):
+        return {"tier": "1", "icon": "🛩", "name": "Cessna", "badge": "C1 · Cessna"}
+    if any(k in m for k in ("12b", "14b", "24b", "small")):
+        return {"tier": "2", "icon": "🚁", "name": "Helicopter", "badge": "C2 · Heli"}
+    return {"tier": "3", "icon": "✈", "name": "Fighter Jet", "badge": "C3 · Heavy"}
+
+_DB_LOCK = threading.RLock()
+_GLOBAL_HOLD = threading.Event()
+
+
+def resolve_fuel_tokens(fuel_preset: str | None = None, num_predict: int | None = None) -> tuple[str, int]:
+    preset = (fuel_preset or "").strip().lower()
+    if preset in FUEL_PRESETS:
+        return preset, FUEL_PRESETS[preset]
+    if num_predict is not None:
+        try:
+            tok = max(256, min(8192, int(num_predict)))
+            for name, val in FUEL_PRESETS.items():
+                if val == tok:
+                    return name, tok
+            return "custom", tok
+        except (TypeError, ValueError):
+            pass
+    return "standard", FUEL_PRESETS["standard"]
+
+
+@contextmanager
+def get_db(db_path: Path = DB_PATH):
+    conn = sqlite3.connect(str(db_path), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 30000")
+        yield conn
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Path = DB_PATH) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    with _DB_LOCK, get_db(db_path) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.executescript(_SCHEMA_SQL)
+        # Forward-migrate v0.1 bays table cleanly if existing DB is present
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(bays)").fetchall()}
+        migrations = [
+            ("capabilities", "TEXT NOT NULL DEFAULT 'general'"),
+            ("model", f"TEXT NOT NULL DEFAULT '{DEFAULT_MODEL}'"),
+            ("last_thought", "TEXT NOT NULL DEFAULT ''"),
+            ("auto_claim", "INTEGER NOT NULL DEFAULT 0"),
+            ("runs_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_run_sec", "REAL NOT NULL DEFAULT 0.0"),
+            ("team_id", "TEXT NOT NULL DEFAULT ''"),
+            ("is_tower", "INTEGER NOT NULL DEFAULT 0"),
+            ("hold_gate", "INTEGER NOT NULL DEFAULT 0"),
+            ("fuel_preset", "TEXT NOT NULL DEFAULT 'standard'"),
+            ("num_predict", "INTEGER NOT NULL DEFAULT 1536"),
+            ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        for col, ddl in migrations:
+            if col not in cols:
+                conn.execute(f"ALTER TABLE bays ADD COLUMN {col} {ddl}")
+
+        # Forward-migrate teams table cleanly (v0.5.1 Masthead + Shared Team Blackboard Cart)
+        tcols = {row[1] for row in conn.execute("PRAGMA table_info(teams)").fetchall()}
+        for col, ddl in (
+            ("masthead", "TEXT NOT NULL DEFAULT ''"),
+            ("shared_cart_id", "TEXT NOT NULL DEFAULT ''"),
+            ("autopilot_runs", "INTEGER NOT NULL DEFAULT 3"),
+            ("autopilot_done", "INTEGER NOT NULL DEFAULT 0"),
+            ("locked_by", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in tcols:
+                conn.execute(f"ALTER TABLE teams ADD COLUMN {col} {ddl}")
+
+        now = utc_now()
+        # Seed default scoped Resources & Connectors if empty
+        if conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0] == 0:
+            seed_resources = [
+                ("everyone", "", "connector", "Membot Persistent Memory", DEFAULT_MEMBOT_URL, "Local Membox cartridge pool (attribution, locks & Why Notes)"),
+                ("everyone", "", "connector", "Membraine Web Reader", DEFAULT_MEMBRAINE_URL, "Headless Chromium primary-source web reader with prompt-injection scanner"),
+                ("team", "ai-newsroom", "file", "Memport Living Roadmap", "memport-proto/MEMPORT-ROADMAP.md", "Shared product/editorial context visible to AI Newsroom"),
+                ("user", "managing-editor", "note", "Managing Editor Private Desk Notes", "local://managing-editor-private", "USER ONLY — hidden from all agents unless ATC changes scope to Team or Everyone"),
+            ]
+            for stype, sid, kind, lbl, uri, notes in seed_resources:
+                conn.execute(
+                    """
+                    INSERT INTO resources (scope_type, scope_id, kind, label, uri, notes, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (stype, sid, kind, lbl, uri, notes, now),
+                )
+
+        # Seed Hangar Pilot Roster library if empty
+        if conn.execute("SELECT COUNT(*) FROM hangar").fetchone()[0] == 0:
+            seed_hangar = [
+                ("fact-checker", "Fact Checker", "researcher", "research,verify,general", "newsroom-research", "qwen2.5:14b", "C2 · Heli", "standard", 1536, ["membraine_read", "hn_comments", "resources_read", "membox_read", "membox_write"], "Fast in-VRAM verifier that opens primary sources via Membraine to double-check claims & URLs."),
+                ("portland-scout", "Portland Local Scout", "generalist", "weather,local,general", "bay-portland-scout", "qwen3:8b", "C1 · Cessna", "brief", 640, ["weather", "membraine_read", "resources_read", "membox_read", "membox_write"], "Ultra-fast local scout built for weather checks, quick lookups, and self-claiming general Job Tickets."),
+                ("copy-editor", "Copy Editor & Masthead", "journalist", "writing,editing,general", "newsroom-drafts", "gemma4:31b", "C3 · Heavy", "feature", 3072, ["resources_read", "membox_read", "membox_write", "draft_export"], "Editorial polisher specializing in headlines, hyperlinks, structure, and publication naming."),
+                ("code-reviewer", "Code & QA Auditor", "analyst", "code,qa,analysis,general", "agent-testbed-qa", "qwen2.5:14b", "C2 · Heli", "standard", 1536, ["resources_read", "membox_read", "membox_write"], "Reviews local workspace files and briefs for bugs, edge cases, and test coverage."),
+                ("cf-fast-scout", "Cloudflare Wire Scout", "researcher", "research,triage,general", "newsroom-research", "cf/@cf/meta/llama-3.1-8b-instruct-fast", "C1 · Cessna", "brief", 640, ["rss_wire", "weather", "resources_read", "membox_read", "membox_write"], "Off-GPU Cloudflare Workers AI scout (bypasses local GPU lock for true parallel flights; requires CF_ACCOUNT_ID + CF_API_TOKEN)."),
+            ]
+            for pid, lbl, role, caps, cid, mdl, acls, fp, npt, tlist, desc in seed_hangar:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO hangar
+                      (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
+                       fuel_preset, num_predict, tools_json, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, lbl, role, caps, cid, mdl, acls, fp, npt, json.dumps(tlist), desc, now),
+                )
+
+        # Seed initial welcome message in Discord-style Team Chat Room if empty
+        if conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0] == 0:
+            conn.execute(
+                """
+                INSERT INTO chat_messages (channel, sender, sender_kind, model, text, ref, created_at)
+                VALUES ('ai-newsroom', 'Controller''s Chair', 'tower', 'gemini-4-neon', ?, '', ?)
+                """,
+                (
+                    "Welcome to **#ai-newsroom**! Mention any pilot (`@ai-researcher`, `@ai-analyst`, `@ai-journalist`) to pull them into the conversation, or type `@ai-newsroom` to kick off a full team pass. Completed flights automatically post summaries here.",
+                    now,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO chat_messages (channel, sender, sender_kind, model, text, ref, created_at)
+                VALUES ('tower-lounge', 'Controller''s Chair', 'tower', 'gemini-4-neon', ?, '', ?)
+                """,
+                (
+                    "**#tower-lounge** is ready for Managing Editor notes, multi-user coordination, and cross-team strategy.",
+                    now,
+                ),
+            )
+        for t in DEFAULT_TEAMS:
+            if not conn.execute("SELECT 1 FROM teams WHERE team_id = ?", (t["team_id"],)).fetchone():
+                conn.execute(
+                    """
+                    INSERT INTO teams
+                      (team_id, label, description, mode, stage_order_json, max_followups,
+                       active_cycle_id, cycle_hops, pending_bay_id, status, last_brief, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', 'IDLE', '', ?)
+                    """,
+                    (
+                        t["team_id"],
+                        t["label"],
+                        t["description"],
+                        t["mode"],
+                        json.dumps(t["stage_order"]),
+                        t["max_followups"],
+                        now,
+                    ),
+                )
+            # Seed default RSS wire feeds for ai-newsroom if none exist yet
+            if t["team_id"] == "ai-newsroom":
+                cnt_f = conn.execute("SELECT COUNT(*) FROM team_feeds WHERE team_id = ?", (t["team_id"],)).fetchone()[0]
+                if cnt_f == 0:
+                    seed_feeds = [
+                        ("TechCrunch AI", "https://techcrunch.com/category/artificial-intelligence/feed/", 0),
+                        ("The Verge AI", "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", 0),
+                        ("MIT Tech Review", "https://www.technologyreview.com/topic/artificial-intelligence/feed", 0),
+                        ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/technology-lab", 1),
+                        ("Hacker News (Algolia AI)", "builtin://hn-algolia", 0),
+                    ]
+                    for src, furl, fai in seed_feeds:
+                        conn.execute(
+                            """
+                            INSERT OR IGNORE INTO team_feeds (team_id, source, url, filter_ai, enabled, created_at)
+                            VALUES (?, ?, ?, ?, 1, ?)
+                            """,
+                            (t["team_id"], src, furl, fai, now),
+                        )
+
+        for bay in DEFAULT_BAYS:
+            existing = conn.execute("SELECT bay_id, model, role, team_id, fuel_preset, num_predict FROM bays WHERE bay_id = ?", (bay["bay_id"],)).fetchone()
+            if not existing:
+                conn.execute(
+                    """
+                    INSERT INTO bays
+                      (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                       status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                       team_id, is_tower, hold_gate, fuel_preset, num_predict, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, '', 0, 0, 0.0, '[]', ?, ?, 0, ?, ?, ?)
+                    """,
+                    (
+                        bay["bay_id"],
+                        bay["slot"],
+                        bay["label"],
+                        bay["role"],
+                        bay["capabilities"],
+                        bay["cart_id"],
+                        bay["agent_id"],
+                        bay["model"],
+                        bay["status"],
+                        bay["ticker"],
+                        bay.get("team_id", ""),
+                        bay.get("is_tower", 0),
+                        bay.get("fuel_preset", "standard"),
+                        bay.get("num_predict", 1536),
+                        now,
+                    ),
+                )
+            else:
+                if bay["bay_id"] in ("ai-researcher", "ai-analyst", "ai-journalist"):
+                    cur_team = existing["team_id"] or bay.get("team_id", "")
+                    cur_fp = existing["fuel_preset"] or bay.get("fuel_preset", "standard")
+                    cur_np = existing["num_predict"] or bay.get("num_predict", 1536)
+                    # Upgrade journalist default fuel to Feature (3072) if still at default standard
+                    if bay["bay_id"] == "ai-journalist" and cur_fp == "standard" and cur_np == 1536:
+                        cur_fp, cur_np = "feature", 3072
+                    conn.execute(
+                        """
+                        UPDATE bays
+                           SET role = ?, capabilities = ?, team_id = ?, is_tower = 0,
+                               fuel_preset = ?, num_predict = ?,
+                               tools_json = CASE WHEN tools_json = '' OR tools_json = '[]' THEN ? ELSE tools_json END,
+                               model = CASE WHEN model = '' THEN ? ELSE model END
+                         WHERE bay_id = ?
+                        """,
+                        (
+                            bay["role"],
+                            bay["capabilities"],
+                            cur_team,
+                            cur_fp,
+                            cur_np,
+                            json.dumps(DEFAULT_TOOLS_BY_ROLE.get(bay["role"], DEFAULT_TOOLS_BY_ROLE["generalist"])),
+                            bay["model"],
+                            bay["bay_id"],
+                        ),
+                    )
+                elif bay["bay_id"] in ("mission-control", "carryover-core"):
+                    conn.execute(
+                        "UPDATE bays SET label = ?, slot = 0, capabilities = ?, model = ?, team_id = '', is_tower = 1, auto_claim = 0 WHERE bay_id = ?",
+                        (bay["label"], bay["capabilities"], bay["model"], bay["bay_id"]),
+                    )
+        conn.commit()
+
+
+def append_flight_log(bay_id: str, phase: str, message: str, detail: str = "", level: str = "INFO") -> None:
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO flight_log (bay_id, level, phase, message, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (bay_id, level, phase, message[:300], detail[:12000], utc_now()),
+        )
+        conn.commit()
+
+
+def update_bay_fields(bay_id: str, **fields: Any) -> None:
+    if not fields:
+        return
+    fields["updated_at"] = utc_now()
+    sets = ", ".join(f"{k} = ?" for k in fields)
+    vals = list(fields.values()) + [bay_id]
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(f"UPDATE bays SET {sets} WHERE bay_id = ?", vals)
+        conn.commit()
+
+
+def record_hot_touch(bay_id: str, cart_id: str, passage_idx: int, preview: str) -> None:
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO hot_stack (bay_id, cart_id, passage_idx, preview, hits, last_hit_at)
+            VALUES (?, ?, ?, ?, 1, ?)
+            ON CONFLICT(bay_id, cart_id, passage_idx)
+            DO UPDATE SET hits = hits + 1,
+                          preview = CASE WHEN excluded.preview != '' THEN excluded.preview ELSE hot_stack.preview END,
+                          last_hit_at = excluded.last_hit_at
+            """,
+            (bay_id, cart_id, int(passage_idx), preview[:200], utc_now()),
+        )
+        conn.commit()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LOCAL OLLAMA CLIENT + SINGLE-GPU QUEUE LOCK
+# ─────────────────────────────────────────────────────────────────────────────
+
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_OLLAMA_LOCK = threading.Lock()
+_LAST_GPU_DONE = 0.0
+_CACHED_MODELS: list[str] = []
+_CACHED_MODELS_TS = 0.0
+
+
+def list_ollama_models(ollama_url: str = DEFAULT_OLLAMA_URL, force: bool = False) -> list[str]:
+    global _CACHED_MODELS, _CACHED_MODELS_TS
+    now = time.monotonic()
+    if not force and _CACHED_MODELS and (_OLLAMA_LOCK.locked() or (now - _CACHED_MODELS_TS) < 20.0):
+        return list(_CACHED_MODELS)
+    try:
+        raw = _NO_PROXY.open(f"{ollama_url.rstrip('/')}/api/tags", timeout=5.0).read().decode("utf-8")
+        data = json.loads(raw)
+        models = [
+            m["name"]
+            for m in data.get("models", [])
+            if isinstance(m, dict) and m.get("name") and "embed" not in m["name"].lower()
+        ]
+        # Prefer gemma4* first
+        models.sort(key=lambda n: (0 if "gemma4" in n.lower() else 1, n.lower()))
+        _CACHED_MODELS = models
+        _CACHED_MODELS_TS = now
+        return list(models)
+    except Exception:
+        return list(_CACHED_MODELS) or [DEFAULT_MODEL]
+
+
+_FLIGHT_PROGRESS: dict[str, dict[str, Any]] = {}
+
+
+def set_flight_progress(bay_id: str, **fields: Any) -> None:
+    cur = dict(_FLIGHT_PROGRESS.get(bay_id) or {})
+    cur.update(fields)
+    cur["updated_at"] = time.monotonic()
+    _FLIGHT_PROGRESS[bay_id] = cur
+
+
+def call_ollama_pilot(
+    prompt: str,
+    *,
+    model: str = DEFAULT_MODEL,
+    system: str = "",
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    num_ctx: int = 8192,
+    num_predict: int = 1536,
+    think: bool | None = None,
+    timeout: int = 600,
+    progress_cb: Any = None,
+) -> tuple[str, str, dict[str, Any]]:
+    """Run local Ollama inference with live NDJSON streaming under a single-GPU lock."""
+    global _LAST_GPU_DONE
+    use_think = ("gemma4" in model.lower() or "qwen3" in model.lower()) if think is None else think
+    body: dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+        "stream": True,
+        "think": use_think,
+        "options": {
+            "temperature": 0.3,
+            "num_ctx": num_ctx,
+            "num_predict": num_predict,
+        },
+    }
+    if system:
+        body["system"] = system
+
+    text_parts: list[str] = []
+    think_parts: list[str] = []
+    final_data: dict[str, Any] = {}
+    think_chunks = 0
+    out_chunks = 0
+
+    with _OLLAMA_LOCK:
+        since_last = time.monotonic() - _LAST_GPU_DONE
+        if _LAST_GPU_DONE > 0 and since_last < GPU_COOLDOWN_SECONDS:
+            time.sleep(GPU_COOLDOWN_SECONDS - since_last)
+        t0 = time.monotonic()
+        last_cb = 0.0
+        if progress_cb:
+            progress_cb({
+                "phase": "loading",
+                "pct": 0,
+                "think_tok": 0,
+                "out_tok": 0,
+                "max_tok": num_predict,
+                "tok_per_sec": 0.0,
+                "elapsed_sec": 0.0,
+                "label": f"Loading {model} & prefilling prompt…",
+                "preview": "",
+            })
+        req = urllib.request.Request(
+            f"{ollama_url.rstrip('/')}/api/generate",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with _NO_PROXY.open(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    th = chunk.get("thinking") or ""
+                    rs = chunk.get("response") or ""
+                    if th:
+                        think_parts.append(th)
+                        think_chunks += 1
+                    if rs:
+                        text_parts.append(rs)
+                        out_chunks += 1
+                    now_m = time.monotonic()
+                    if progress_cb and (now_m - last_cb >= 0.35 or chunk.get("done")):
+                        last_cb = now_m
+                        el = round(now_m - t0, 1)
+                        total_c = think_chunks + out_chunks
+                        tps = round(total_c / max(0.25, now_m - t0), 1)
+                        if out_chunks > 0:
+                            phase = "writing"
+                            pct = min(98, max(3, int((out_chunks / max(1, num_predict)) * 100)))
+                            lbl = f"Writing · {out_chunks}/{num_predict} tok ({pct}%) · {tps} tok/s · {el}s"
+                            prev = "".join(text_parts[-40:])[-180:].strip()
+                        elif think_chunks > 0:
+                            phase = "thinking"
+                            pct = min(95, int((think_chunks / max(1, num_predict)) * 100))
+                            lbl = f"Thinking · {think_chunks} tok · {tps} tok/s · {el}s"
+                            prev = "".join(think_parts[-40:])[-180:].strip()
+                        else:
+                            phase = "loading"
+                            pct = 0
+                            lbl = f"Loading {model} & prefilling prompt… ({el}s)"
+                            prev = ""
+                        progress_cb({
+                            "phase": phase,
+                            "pct": pct,
+                            "think_tok": think_chunks,
+                            "out_tok": out_chunks,
+                            "max_tok": num_predict,
+                            "tok_per_sec": tps,
+                            "elapsed_sec": el,
+                            "label": lbl,
+                            "preview": prev,
+                        })
+                    if chunk.get("done"):
+                        final_data = chunk
+                        break
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raise RuntimeError(f"Ollama HTTP {exc.code}: {err_body or exc.reason}") from exc
+        finally:
+            _LAST_GPU_DONE = time.monotonic()
+
+    dt = round(time.monotonic() - t0, 2)
+    text = "".join(text_parts).strip()
+    thinking = "".join(think_parts).strip()
+    meta = {
+        "elapsed_sec": dt,
+        "prompt_eval_count": final_data.get("prompt_eval_count"),
+        "eval_count": final_data.get("eval_count") or out_chunks,
+        "done_reason": final_data.get("done_reason"),
+        "thinking_chars": len(thinking),
+    }
+    return text, thinking, meta
+
+
+def cf_configured() -> bool:
+    return bool(os.environ.get("CF_ACCOUNT_ID", "").strip() and os.environ.get("CF_API_TOKEN", "").strip())
+
+
+def get_daily_neuron_usage() -> dict[str, Any]:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with _DB_LOCK, get_db() as conn:
+        row = conn.execute("SELECT * FROM neuron_usage WHERE day_utc = ?", (day,)).fetchone()
+    used = int(row["neurons_est"]) if row else 0
+    calls = int(row["calls_count"]) if row else 0
+    return {
+        "day_utc": day,
+        "used": used,
+        "limit": CF_DAILY_NEURON_LIMIT,
+        "pct": round(min(100.0, (used / max(1, CF_DAILY_NEURON_LIMIT)) * 100.0), 1),
+        "calls": calls,
+        "configured": cf_configured(),
+    }
+
+
+def _record_cf_neurons(est_neurons: int) -> None:
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO neuron_usage (day_utc, neurons_est, calls_count, updated_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(day_utc)
+            DO UPDATE SET neurons_est = neurons_est + excluded.neurons_est,
+                          calls_count = calls_count + 1,
+                          updated_at = excluded.updated_at
+            """,
+            (day, max(1, int(est_neurons)), now),
+        )
+        conn.commit()
+
+
+def call_cloudflare_pilot(
+    prompt: str,
+    *,
+    model: str,
+    system: str = "",
+    num_predict: int = 1024,
+    timeout: int = 120,
+) -> tuple[str, str, dict[str, Any]]:
+    """Call Cloudflare Workers AI OpenAI-compatible endpoint (bypasses local GPU lock for parallel flights!)."""
+    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError(
+            "Cloudflare Workers AI not configured yet. Set CF_ACCOUNT_ID and CF_API_TOKEN env vars before starting Memport."
+        )
+    cf_model = model[3:] if model.startswith("cf/") else model
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    body = {"model": cf_model, "messages": messages, "max_tokens": num_predict, "temperature": 0.3}
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}", "User-Agent": "Proto-Memport/0.5"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"Cloudflare HTTP {exc.code}: {err_body or exc.reason}") from exc
+    dt = round(time.monotonic() - t0, 2)
+    choice = (data.get("choices") or [{}])[0]
+    text = str((choice.get("message") or {}).get("content") or "").strip()
+    usage = data.get("usage") or {}
+    ptok = int(usage.get("prompt_tokens") or (len(prompt) // 4))
+    ctok = int(usage.get("completion_tokens") or (len(text) // 4))
+    # Rough conservative neuron estimate (~4 neurons / 1k input, ~20 / 1k output on 8B class)
+    est_neurons = max(5, int((ptok * 0.005) + (ctok * 0.025)))
+    _record_cf_neurons(est_neurons)
+    meta = {
+        "elapsed_sec": dt,
+        "prompt_eval_count": ptok,
+        "eval_count": ctok,
+        "done_reason": choice.get("finish_reason") or "stop",
+        "thinking_chars": 0,
+        "provider": "cloudflare",
+        "neurons_est": est_neurons,
+    }
+    return text, "", meta
+
+
+def post_chat_message(
+    channel: str,
+    sender: str,
+    text: str,
+    *,
+    sender_kind: str = "human",
+    model: str = "",
+    ref: str = "",
+) -> int:
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO chat_messages (channel, sender, sender_kind, model, text, ref, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (channel.strip() or "ai-newsroom", sender.strip() or "managing-editor", sender_kind, model, text[:6000], ref, now),
+        )
+        mid = int(cur.lastrowid or 0)
+        conn.commit()
+    return mid
+
+
+AI_RSS_FEEDS: list[tuple[str, str, bool]] = [
+    # (Source Name, Feed URL, ai_keyword_filter_required)
+    ("TechCrunch AI", "https://techcrunch.com/category/artificial-intelligence/feed/", False),
+    ("The Verge AI", "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml", False),
+    ("MIT Tech Review", "https://www.technologyreview.com/topic/artificial-intelligence/feed", False),
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/technology-lab", True),
+]
+_AI_KW_RE = re.compile(r"\b(ai|llm|agent|model|openai|anthropic|google|gemini|claude|nvidia|gpu|neural|robot|copilot|inference|deepseek|meta|xai)\b", re.I)
+
+
+def _fetch_single_rss(source: str, url: str, filter_ai: bool = False, per_feed: int = 4) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Proto-Memport/0.3 (+local-newsroom)"})
+        with urllib.request.urlopen(req, timeout=7.0) as resp:
+            raw = resp.read(600_000)
+        root = ET.fromstring(raw)
+        atom_ns = "{http://www.w3.org/2005/Atom}"
+        items = root.findall(".//item") or root.findall(f".//{atom_ns}entry")
+        for it in items:
+            t_el = it.find("title")
+            if t_el is None:
+                t_el = it.find(f"{atom_ns}title")
+            title = re.sub(r"\s+", " ", (t_el.text or "").strip()) if t_el is not None else ""
+            if not title:
+                continue
+            if filter_ai and not _AI_KW_RE.search(title):
+                continue
+            link = ""
+            l_el = it.find("link")
+            if l_el is not None:
+                link = (l_el.text or l_el.attrib.get("href") or "").strip()
+            else:
+                l_el = it.find(f"{atom_ns}link")
+                if l_el is not None:
+                    link = (l_el.attrib.get("href") or l_el.text or "").strip()
+            pub = ""
+            for tag in ("pubDate", "published", "updated", f"{atom_ns}published", f"{atom_ns}updated"):
+                p_el = it.find(tag)
+                if p_el is not None and p_el.text:
+                    pub = p_el.text.strip()[:25]
+                    break
+            out.append(
+                {
+                    "source": source,
+                    "title": title,
+                    "url": link,
+                    "created_at": pub or utc_now()[:19],
+                    "points": "",
+                    "comments": "",
+                    "author": source,
+                }
+            )
+            if len(out) >= per_feed:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def probe_rss_feed(url: str, filter_ai: bool = False) -> dict[str, Any]:
+    """Live test-probe a candidate RSS/Atom URL so the user immediately sees if it parses cleanly."""
+    if url.startswith("builtin://"):
+        return {"ok": True, "count": 5, "sample": "Built-in Hacker News Algolia live AI query"}
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Proto-Memport/0.3 (+local-newsroom)"})
+        with urllib.request.urlopen(req, timeout=7.0) as resp:
+            raw = resp.read(600_000)
+        root = ET.fromstring(raw)
+        atom_ns = "{http://www.w3.org/2005/Atom}"
+        items = root.findall(".//item") or root.findall(f".//{atom_ns}entry")
+        sample = ""
+        matched = 0
+        for it in items:
+            t_el = it.find("title")
+            if t_el is None:
+                t_el = it.find(f"{atom_ns}title")
+            title = re.sub(r"\s+", " ", (t_el.text or "").strip()) if t_el is not None else ""
+            if not title:
+                continue
+            if filter_ai and not _AI_KW_RE.search(title):
+                continue
+            matched += 1
+            if not sample:
+                sample = title[:90]
+        return {"ok": matched > 0, "count": matched, "total_items": len(items), "sample": sample or "(0 matching items)"}
+    except Exception as exc:
+        return {"ok": False, "count": 0, "sample": "", "error": str(exc)[:140]}
+
+
+def get_team_feeds(team_id: str) -> list[dict[str, Any]]:
+    with _DB_LOCK, get_db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM team_feeds WHERE team_id = ? ORDER BY id ASC",
+            (team_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def fetch_live_ai_headlines(query: str = "AI LLM agent memory", limit: int = 16, team_id: str = "ai-newsroom") -> list[dict[str, str]]:
+    """Pull blended live stories across the team's enabled RSS/Atom feeds + optional HN Algolia."""
+    hits: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    configured = get_team_feeds(team_id) if team_id else []
+    enabled_feeds = [f for f in configured if f.get("enabled")]
+    use_hn = False
+
+    if enabled_feeds:
+        per_feed = max(2, min(5, limit // max(1, len(enabled_feeds)) + 1))
+        for f in enabled_feeds:
+            if f["url"] == "builtin://hn-algolia":
+                use_hn = True
+                continue
+            for item in _fetch_single_rss(f["source"], f["url"], filter_ai=bool(f.get("filter_ai")), per_feed=per_feed):
+                u = item.get("url") or item["title"]
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    hits.append(item)
+    else:
+        use_hn = True
+        for source, feed_url, need_filter in AI_RSS_FEEDS:
+            for item in _fetch_single_rss(source, feed_url, filter_ai=need_filter, per_feed=3):
+                u = item.get("url") or item["title"]
+                if u not in seen_urls:
+                    seen_urls.add(u)
+                    hits.append(item)
+
+    if use_hn:
+        q = urllib.parse.quote_plus(query[:100] or "AI agent")
+        hn_url = f"https://hn.algolia.com/api/v1/search_by_date?query={q}&tags=story&hitsPerPage=5"
+        try:
+            req = urllib.request.Request(hn_url, headers={"User-Agent": "Proto-Memport/0.3"})
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for h in data.get("hits", []):
+                title = (h.get("title") or "").strip()
+                if not title:
+                    continue
+                link = (h.get("url") or f"https://news.ycombinator.com/item?id={h.get('objectID', '')}").strip()
+                if link in seen_urls:
+                    continue
+                seen_urls.add(link)
+                hits.append(
+                    {
+                        "source": "Hacker News",
+                        "title": title,
+                        "url": link,
+                        "created_at": str(h.get("created_at", ""))[:19],
+                        "points": str(h.get("points") or 0),
+                        "comments": str(h.get("num_comments") or 0),
+                        "author": str(h.get("author") or ""),
+                    }
+                )
+        except Exception as exc:
+            if not hits:
+                return [{"source": "Wire", "title": f"[Live fetch unavailable: {exc}]", "url": "", "created_at": utc_now(), "points": "0", "comments": "0", "author": ""}]
+
+    return hits[:limit]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MEMBRAINE (8300 SSE MCP) PRIMARY-SOURCE READER + HN COMMENTS + RESOURCES
+# ─────────────────────────────────────────────────────────────────────────────
+
+class MembraineBridge:
+    """Stdlib SSE MCP client for local Membraine web reader (http://127.0.0.1:8300/sse)."""
+
+    def __init__(self, sse_url: str = DEFAULT_MEMBRAINE_URL):
+        self.sse_url = sse_url
+        self._health_ok = False
+        self._health_ts = 0.0
+        self._lock = threading.Lock()
+
+    def check_health(self, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force and (now - self._health_ts) < 20.0:
+            return self._health_ok
+        try:
+            req = urllib.request.Request(self.sse_url, headers={"Accept": "text/event-stream"})
+            with _NO_PROXY.open(req, timeout=2.0) as resp:
+                self._health_ok = resp.status == 200
+        except Exception:
+            self._health_ok = False
+        self._health_ts = now
+        return self._health_ok
+
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], timeout: float = 35.0) -> dict[str, Any]:
+        """Run one isolated SSE MCP tool call against Membraine (handles 202 Accepted cleanly)."""
+        with self._lock:
+            base = self.sse_url.rsplit("/sse", 1)[0]
+            ep_holder: list[str] = []
+            res_holder: dict[int, dict[str, Any]] = {}
+            err_holder: list[str] = []
+            done_ev = threading.Event()
+            ep_ev = threading.Event()
+
+            def _sse_reader() -> None:
+                try:
+                    req = urllib.request.Request(self.sse_url, headers={"Accept": "text/event-stream"})
+                    with _NO_PROXY.open(req, timeout=timeout) as resp:
+                        ev_name = ""
+                        for raw in resp:
+                            if done_ev.is_set():
+                                break
+                            line = raw.decode("utf-8", errors="replace").strip()
+                            if line.startswith("event:"):
+                                ev_name = line[6:].strip()
+                            elif line.startswith("data:"):
+                                data = line[5:].strip()
+                                if ev_name == "endpoint":
+                                    ep_holder.append(data)
+                                    ep_ev.set()
+                                else:
+                                    try:
+                                        msg = json.loads(data)
+                                        if isinstance(msg, dict) and "id" in msg:
+                                            res_holder[int(msg["id"])] = msg
+                                            if int(msg["id"]) == 2:
+                                                done_ev.set()
+                                                break
+                                    except json.JSONDecodeError:
+                                        pass
+                except Exception as exc:
+                    if not done_ev.is_set():
+                        err_holder.append(str(exc))
+                        ep_ev.set()
+                        done_ev.set()
+
+            t = threading.Thread(target=_sse_reader, daemon=True)
+            t.start()
+            if not ep_ev.wait(5.0) or not ep_holder:
+                done_ev.set()
+                raise RuntimeError(f"Membraine SSE handshake failed: {err_holder[0] if err_holder else 'timeout'}")
+
+            post_url = f"{base}{ep_holder[0]}" if ep_holder[0].startswith("/") else ep_holder[0]
+
+            def _post(obj: dict[str, Any]) -> None:
+                req = urllib.request.Request(
+                    post_url,
+                    data=json.dumps(obj).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with _NO_PROXY.open(req, timeout=8.0) as _r:
+                        pass
+                except http.client.IncompleteRead:
+                    pass
+
+            _post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {},
+                        "clientInfo": {"name": "proto-memport", "version": "0.4.0"},
+                    },
+                }
+            )
+            time.sleep(0.15)
+            _post({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+            _post(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments},
+                }
+            )
+            done_ev.wait(timeout)
+            done_ev.set()
+            if 2 not in res_holder:
+                raise RuntimeError(f"Membraine {tool_name} failed: {err_holder[0] if err_holder else 'timeout'}")
+            msg = res_holder[2]
+            if "error" in msg:
+                raise RuntimeError(str(msg["error"]))
+            res = msg.get("result", {})
+            texts = [c.get("text", "") for c in res.get("content", []) if isinstance(c, dict) and c.get("type") == "text"]
+            joined = "\n".join(texts).strip()
+            try:
+                parsed = json.loads(joined)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+            return {"text": joined}
+
+    def fetch_article(self, url: str, query: str = "", max_chars: int = 2400) -> dict[str, Any]:
+        """Fetch sanitized primary-source article markdown via Membraine (with injection scan)."""
+        if query:
+            data = self.call_tool("web_fetch_search", {"url": url, "query": query, "top_k": 4}, timeout=35.0)
+            chunks = data.get("chunks") or []
+            body = "\n\n".join(str(c.get("text", c) if isinstance(c, dict) else c) for c in chunks)
+        else:
+            data = self.call_tool("web_fetch_all", {"url": url}, timeout=35.0)
+            body = str(data.get("markdown") or data.get("content") or data.get("text") or "")
+        threats = data.get("threats") or []
+        title = str(data.get("title") or "")
+        return {
+            "url": url,
+            "title": title,
+            "text": body.strip()[:max_chars],
+            "threats_count": len(threats) if isinstance(threats, list) else 0,
+        }
+
+
+MEMBRAINE = MembraineBridge(DEFAULT_MEMBRAINE_URL)
+
+
+def _strip_html(raw: str) -> str:
+    txt = html.unescape(raw or "")
+    txt = re.sub(r"<p\s*/?>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    return re.sub(r"\n{3,}", "\n\n", txt).strip()
+
+
+def fetch_hn_item_comments(item_id: str, max_comments: int = 10, max_chars: int = 2600) -> dict[str, Any]:
+    """Fetch a Hacker News story and top founder/community comments via Algolia Items API."""
+    url = f"https://hn.algolia.com/api/v1/items/{urllib.parse.quote(str(item_id).strip())}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Proto-Memport/0.4"})
+    with urllib.request.urlopen(req, timeout=10.0) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    title = str(data.get("title") or f"HN Item #{item_id}")
+    author = str(data.get("author") or "")
+    story_url = str(data.get("url") or f"https://news.ycombinator.com/item?id={item_id}")
+    lines = [f"HN STORY #{item_id}: {title} (by {author}) | {story_url}"]
+    if data.get("text"):
+        lines.append("POST TEXT:\n" + _strip_html(str(data["text"]))[:800])
+    children = data.get("children") or []
+    kept = 0
+    for ch in children:
+        if kept >= max_comments:
+            break
+        ctext = _strip_html(str(ch.get("text") or ""))
+        if not ctext:
+            continue
+        cauth = str(ch.get("author") or "anon")
+        lines.append(f"- [{cauth}]: {ctext[:360]}")
+        kept += 1
+    return {
+        "item_id": str(item_id),
+        "title": title,
+        "url": f"https://news.ycombinator.com/item?id={item_id}",
+        "comments_read": kept,
+        "text": "\n".join(lines)[:max_chars],
+    }
+
+
+_WMO_CODES = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Depositing rime fog",
+    51: "Light drizzle", 53: "Moderate drizzle", 55: "Dense drizzle",
+    61: "Slight rain", 63: "Moderate rain", 65: "Heavy rain",
+    71: "Slight snow", 73: "Moderate snow", 75: "Heavy snow",
+    80: "Rain showers", 81: "Moderate rain showers", 82: "Violent rain showers",
+    95: "Thunderstorm",
+}
+
+
+def fetch_weather_forecast(location_query: str, days: int = 7) -> dict[str, Any]:
+    """Fetch live weather forecast via Open-Meteo (zero API key, stdlib only)."""
+    clean_q = re.sub(r"\b(downtown|metro|area|city of)\b", "", location_query, flags=re.I).strip(" ,.")
+    # Prefer just city name for Open-Meteo geocoder, use state/region hint to pick best match
+    parts = [p.strip() for p in re.split(r"[,\s]+", clean_q) if p.strip()]
+    city_q = clean_q.split(",")[0].strip() if "," in clean_q else (" ".join(parts[:2]) if len(parts) > 1 and len(parts[-1]) > 2 else (parts[0] if parts else "Portland"))
+    state_hint = clean_q.lower()
+    geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote_plus(city_q)}&count=6&language=en&format=json"
+    geo = json.loads(urllib.request.urlopen(urllib.request.Request(geo_url, headers={"User-Agent": "Proto-Memport/0.4"}), timeout=8.0).read().decode("utf-8"))
+    results = geo.get("results") or []
+    if not results and len(parts) > 1:
+        geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote_plus(parts[0])}&count=6&language=en&format=json"
+        geo = json.loads(urllib.request.urlopen(urllib.request.Request(geo_url, headers={"User-Agent": "Proto-Memport/0.4"}), timeout=8.0).read().decode("utf-8"))
+        results = geo.get("results") or []
+    if not results:
+        raise RuntimeError(f"Location '{location_query}' not found by Open-Meteo geocoder")
+
+    chosen = results[0]
+    for r in results:
+        admin = str(r.get("admin1") or "").lower()
+        cc = str(r.get("country_code") or "").lower()
+        if (admin and admin in state_hint) or (admin == "oregon" and re.search(r"\bor\b", state_hint)):
+            chosen = r
+            break
+        if cc == "us" and re.search(r"\b(us|usa|or|wa|ca|ny|tx|fl|il|co)\b", state_hint):
+            chosen = r
+
+    lat, lon = chosen["latitude"], chosen["longitude"]
+    fc_url = (
+        f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+        f"&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m"
+        f"&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code"
+        f"&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto&forecast_days={min(14, max(3, days))}"
+    )
+    fc = json.loads(urllib.request.urlopen(urllib.request.Request(fc_url, headers={"User-Agent": "Proto-Memport/0.4"}), timeout=8.0).read().decode("utf-8"))
+    loc_label = ", ".join(x for x in [chosen.get("name"), chosen.get("admin1"), chosen.get("country")] if x)
+    cur = fc.get("current") or {}
+    lines = [
+        f"LIVE WEATHER FOR: {loc_label} (lat={lat:.3f}, lon={lon:.3f}, tz={fc.get('timezone')})",
+        f"Current: {cur.get('temperature_2m')}°F, {_WMO_CODES.get(cur.get('weather_code'), 'code ' + str(cur.get('weather_code')))}, "
+        f"humidity {cur.get('relative_humidity_2m')}%, wind {cur.get('wind_speed_10m')} mph",
+        "Daily Forecast:",
+    ]
+    d = fc.get("daily") or {}
+    for dt_s, tmax, tmin, pop, wcode in zip(
+        d.get("time", []),
+        d.get("temperature_2m_max", []),
+        d.get("temperature_2m_min", []),
+        d.get("precipitation_probability_max", []),
+        d.get("weather_code", []),
+    ):
+        lines.append(f"- {dt_s}: High {tmax}°F / Low {tmin}°F · {_WMO_CODES.get(wcode, 'Mixed')} · Precip prob {pop}%")
+    return {"location": loc_label, "text": "\n".join(lines), "url": "https://open-meteo.com/"}
+
+
+def _extract_weather_location(text: str) -> str:
+    if not re.search(r"\b(weather|forecast|temperature|rain|snow|humid)\b", text, flags=re.I):
+        return ""
+    m = re.search(r"\b(?:weather|forecast|temperature)\s+(?:in|for|at)\s+([A-Za-z][A-Za-z\s.,-]{1,42}?)(?:\s+(?:will|be|on|today|tomorrow|this|next)\b|[?.!\n]|$)", text, flags=re.I)
+    if m:
+        return m.group(1).strip(" ,.")
+    m2 = re.search(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?(?:,\s*[A-Z]{2}|\s+(?:Oregon|Washington|California|Texas|New York)))\b", text)
+    if m2:
+        return m2.group(1).strip(" ,.")
+    return ""
+
+
+def fetch_web_search(query: str, limit: int = 5) -> dict[str, Any]:
+    """Zero-key, zero-CAPTCHA general web search combining Wikipedia Search API + HN Algolia."""
+    q = query.strip()[:180]
+    if not q:
+        return {"query": "", "results": [], "text": ""}
+    results: list[dict[str, str]] = []
+    hdrs = {"User-Agent": "Proto-Memport/0.5 (local agentic workbench)"}
+
+    # 1. Wikipedia Action Search API (general knowledge, places, concepts, people)
+    try:
+        wurl = f"https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={urllib.parse.quote_plus(q)}&srlimit={min(3, limit)}&format=json"
+        wdata = json.loads(urllib.request.urlopen(urllib.request.Request(wurl, headers=hdrs), timeout=7.0).read().decode("utf-8"))
+        for hit in (wdata.get("query") or {}).get("search", []):
+            title = str(hit.get("title") or "").strip()
+            snip = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html.unescape(str(hit.get("snippet") or "")))).strip()
+            if title:
+                results.append({
+                    "source": "Wikipedia",
+                    "title": title,
+                    "url": "https://en.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                    "snippet": snip[:240],
+                })
+    except Exception:
+        pass
+
+    # 2. Hacker News Algolia Search API (tech, AI, software, primary-source links)
+    try:
+        rem = max(2, limit - len(results))
+        hurl = f"https://hn.algolia.com/api/v1/search?query={urllib.parse.quote_plus(q)}&tags=story&hitsPerPage={rem}"
+        hdata = json.loads(urllib.request.urlopen(urllib.request.Request(hurl, headers=hdrs), timeout=7.0).read().decode("utf-8"))
+        for hit in hdata.get("hits", []):
+            title = str(hit.get("title") or "").strip()
+            h_url = str(hit.get("url") or "").strip() or f"https://news.ycombinator.com/item?id={hit.get('objectID', '')}"
+            pts = hit.get("points") or 0
+            cmts = hit.get("num_comments") or 0
+            dt = str(hit.get("created_at") or "")[:10]
+            if title and h_url.startswith("http"):
+                results.append({
+                    "source": "Web/HN",
+                    "title": title,
+                    "url": h_url,
+                    "snippet": f"{dt} · {pts} pts, {cmts} comments" if pts else dt,
+                })
+    except Exception:
+        pass
+
+    lines = [f"LIVE WEB SEARCH QUERY: {q}"]
+    for i, r in enumerate(results[:limit], 1):
+        lines.append(f"{i}. [{r['source']}] [{r['title']}]({r['url']})" + (f" — {r['snippet']}" if r["snippet"] else ""))
+    return {"query": q, "results": results[:limit], "text": "\n".join(lines) if results else ""}
+
+
+def _extract_web_search_query(mission: str, cue_blob: str, role: str, is_chat_reply: bool) -> str:
+    """Decide whether to trigger live general web search and extract a concise query."""
+    # Never hijack explicit weather queries or pure article-recall questions
+    m_explicit = re.search(r"(?:search(?:\s+the\s+web)?(?:\s+for)?|look\s+up|google|find\s+info\s+on|web_search:)\s*[:\-]?\s*([^\n?.!]{3,110})", cue_blob, flags=re.I)
+    if m_explicit:
+        return m_explicit.group(1).strip(" \"'.,")
+    if role == "generalist" and not _extract_weather_location(cue_blob):
+        # Extract first meaningful line from mission/ticket
+        clean = re.sub(r"^\[(?:CHAT|OPEN TICKET|ORDER|TEAM BROADCAST)[^\]]*\]\s*", "", mission.strip(), flags=re.I)
+        clean = re.sub(r"@[\w.-]+", "", clean).strip()
+        first_line = clean.splitlines()[0].strip() if clean else ""
+        if len(first_line) >= 8 and not re.search(r"\b(your cart|show me the article|latest draft|wrap up)\b", first_line, flags=re.I):
+            return first_line[:110]
+    if is_chat_reply:
+        clean = re.sub(r"^\[CHAT[^\]]*\]\s*", "", mission.strip(), flags=re.I)
+        clean = re.sub(r"@[\w.-]+", "", clean).strip()
+        if re.search(r"\b(latest|news about|who is|what is|price of|when did|find|search|look up)\b", clean, flags=re.I) and not re.search(r"\b(article|draft|cart|blog|name)\b", clean, flags=re.I):
+            return clean.splitlines()[0].strip()[:110]
+    return ""
+
+
+_POLYMATH_QUERIES: dict[str, str] = {
+    "poly-linguist": "categorical compositional distributional semantics DisCoCat formal grammar vector embeddings",
+    "poly-aiml": "Platonic Representation Hypothesis vector symbolic architecture hyperdimensional computing modern Hopfield attractor",
+    "poly-physicist": "Noether symmetry gauge invariance Hamiltonian energy landscape neural representation manifold",
+    "poly-math": "category theory sheaf theory manifold alignment Gromov Wasserstein Procrustes embedding space",
+    "poly-music": "geometric music theory Tymoczko orbifold Tonnetz tonal tension attractor dynamics embeddings",
+    "poly-pi": "representation alignment hyperdimensional computing attractor dynamics cross-domain embeddings",
+}
+
+
+def fetch_academic_papers(query: str, limit: int = 6) -> dict[str, Any]:
+    """Zero-key, zero-CAPTCHA academic literature search combining arXiv Atom API + OpenAlex Works API."""
+    q = query.strip()[:180]
+    if not q:
+        return {"query": "", "papers": [], "text": ""}
+    papers: list[dict[str, str]] = []
+    hdrs = {"User-Agent": "Proto-Memport/0.6 (local academic workbench; mailto:memport@project-you.local)"}
+
+    # 1. OpenAlex Works REST API (peer-reviewed journals, conferences, citation counts & DOIs)
+    try:
+        oa_url = (
+            f"https://api.openalex.org/works?search={urllib.parse.quote_plus(q)}"
+            f"&per-page={min(4, limit)}&sort=relevance_score:desc"
+            f"&select=id,title,publication_year,doi,cited_by_count,authorships,primary_location"
+        )
+        oa = json.loads(urllib.request.urlopen(urllib.request.Request(oa_url, headers=hdrs), timeout=9.0).read().decode("utf-8"))
+        for w in oa.get("results") or []:
+            title = str(w.get("title") or "").strip()
+            if not title:
+                continue
+            authors = [
+                (a.get("author") or {}).get("display_name", "")
+                for a in (w.get("authorships") or [])[:3]
+                if (a.get("author") or {}).get("display_name")
+            ]
+            auth_s = ", ".join(authors) + (" et al." if len(w.get("authorships") or []) > 3 else "")
+            year = str(w.get("publication_year") or "")
+            cites = int(w.get("cited_by_count") or 0)
+            venue = ((w.get("primary_location") or {}).get("source") or {}).get("display_name") or ""
+            url = str(w.get("doi") or w.get("id") or "").strip()
+            papers.append({
+                "source": "OpenAlex",
+                "title": title,
+                "authors": auth_s or "Unknown",
+                "year": year,
+                "venue": venue[:60],
+                "citations": str(cites),
+                "url": url,
+                "abstract": "",
+            })
+    except Exception:
+        pass
+
+    # 2. arXiv Atom API (fresh preprints + abstract snippets!)
+    try:
+        terms = [t for t in re.findall(r"[A-Za-z0-9-]+", q) if len(t) > 2][:6]
+        arxiv_q = "+AND+".join(f"all:{urllib.parse.quote_plus(t)}" for t in terms[:4]) if terms else urllib.parse.quote_plus(q)
+        ax_url = f"https://export.arxiv.org/api/query?search_query={arxiv_q}&start=0&max_results={min(4, limit)}&sortBy=relevance"
+        raw_xml = urllib.request.urlopen(urllib.request.Request(ax_url, headers=hdrs), timeout=9.0).read().decode("utf-8", errors="replace")
+        root = ET.fromstring(raw_xml)
+        ns = {"a": "http://www.w3.org/2005/Atom"}
+        seen_t = {p["title"].lower() for p in papers}
+        for entry in root.findall("a:entry", ns):
+            title = re.sub(r"\s+", " ", (entry.findtext("a:title", default="", namespaces=ns) or "")).strip()
+            if not title or title.lower() in seen_t:
+                continue
+            seen_t.add(title.lower())
+            aid_url = (entry.findtext("a:id", default="", namespaces=ns) or "").strip().replace("http://", "https://")
+            pub = (entry.findtext("a:published", default="", namespaces=ns) or "")[:4]
+            auths = [a.findtext("a:name", default="", namespaces=ns) or "" for a in entry.findall("a:author", ns)[:3]]
+            auth_s = ", ".join(a for a in auths if a) + (" et al." if len(entry.findall("a:author", ns)) > 3 else "")
+            abst = re.sub(r"\s+", " ", (entry.findtext("a:summary", default="", namespaces=ns) or "")).strip()[:240]
+            papers.append({
+                "source": "arXiv",
+                "title": title,
+                "authors": auth_s or "Unknown",
+                "year": pub,
+                "venue": "arXiv",
+                "citations": "",
+                "url": aid_url,
+                "abstract": abst,
+            })
+    except Exception:
+        pass
+
+    lines = [f"VERIFIED ACADEMIC LITERATURE QUERY: {q}"]
+    for i, p in enumerate(papers[:limit], 1):
+        meta_bits = [b for b in (p["authors"], p["year"], p["venue"], f"{p['citations']} cites" if p["citations"] else "") if b]
+        lines.append(f"{i}. [{p['source']}] [{p['title']}]({p['url']}) — {' · '.join(meta_bits)}")
+        if p["abstract"]:
+            lines.append(f"   Abstract: {p['abstract']}...")
+    return {"query": q, "papers": papers[:limit], "text": "\n".join(lines) if papers else ""}
+
+
+def _build_paper_search_query(bay_id: str, bay_label: str, mission: str, cue_blob: str) -> str:
+    if bay_id in _POLYMATH_QUERIES:
+        # Combine discipline core query with any extra user focus keywords
+        clean_m = re.sub(r"\[[^\]]+\]", "", mission or "").strip()
+        extra = " ".join(re.findall(r"[A-Za-z][A-Za-z0-9-]{3,}", clean_m)[:4])
+        base = _POLYMATH_QUERIES[bay_id]
+        return f"{base} {extra}".strip()[:160]
+    clean = re.sub(r"\[[^\]]+\]", "", mission or cue_blob).strip()
+    clean = re.sub(r"@[\w.-]+", "", clean).strip()
+    first_line = clean.splitlines()[0].strip() if clean else ""
+    return first_line[:130] if len(first_line) >= 8 else ""
+
+
+def get_latest_flight_trail(bay_id: str) -> list[dict[str, Any]]:
+    """Return chronological steps of the bay's most recent flight (from latest TAKEOFF onward)."""
+    with _DB_LOCK, get_db() as conn:
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM flight_log WHERE bay_id = ? ORDER BY id DESC LIMIT 30",
+                (bay_id,),
+            ).fetchall()
+        ]
+    if not rows:
+        return []
+    trail: list[dict[str, Any]] = []
+    for r in rows:
+        trail.append(r)
+        if r.get("phase") == "TAKEOFF":
+            break
+    trail.reverse()
+    return trail
+
+
+def get_bay_tools(bay: dict[str, Any]) -> list[str]:
+    raw = bay.get("tools_json") or ""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(parsed, list) and parsed:
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    role = (bay.get("role") or "generalist").lower()
+    return list(DEFAULT_TOOLS_BY_ROLE.get(role, DEFAULT_TOOLS_BY_ROLE["generalist"]))
+
+
+def get_visible_resources_for_bay(bay_id: str, team_id: str) -> list[dict[str, Any]]:
+    """Return enabled resources visible to this bay (strictly excludes scope_type='user'!)."""
+    with _DB_LOCK, get_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM resources
+             WHERE enabled = 1
+               AND (
+                    scope_type = 'everyone'
+                 OR (scope_type = 'team' AND scope_id = ? AND ? != '')
+                 OR (scope_type = 'bay' AND scope_id = ?)
+               )
+             ORDER BY id ASC
+            """,
+            (team_id, team_id, bay_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _format_resources_context(resources: list[dict[str, Any]]) -> str:
+    if not resources:
+        return ""
+    lines = []
+    for r in resources:
+        scope_tag = r["scope_type"] if not r["scope_id"] else f"{r['scope_type']}:{r['scope_id']}"
+        lines.append(f"- [{r['kind'].upper()} · {scope_tag}] {r['label']} -> {r['uri']}" + (f" ({r['notes']})" if r.get("notes") else ""))
+        # Safely preview confined files inside TESTBED_DIR (up to 3800 chars so full seed transcripts fit cleanly)
+        if r["kind"] == "file":
+            doc = read_draft_file(r["uri"])
+            if doc and doc.get("markdown"):
+                lines.append("  FILE EXCERPT:\n  " + doc["markdown"][:3800].replace("\n", "\n  "))
+    return "\n".join(lines)[:4800]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LIGHTWEIGHT MEMBOT MCP BRIDGE (RATE-LIMIT SAFE)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class MembotBridge:
+    def __init__(self, url: str = DEFAULT_MEMBOT_URL, api_key: str = ""):
+        self.url = url
+        self.api_key = api_key
+        self.session_id: str | None = None
+        self._req_id = 0
+        self._lock = threading.Lock()
+        self._cache_pool: dict[str, dict[str, Any]] = {}
+        self._cache_pool_ts: float = 0.0
+        self._last_error: str = ""
+
+    def _post(self, payload: dict[str, Any], expect_response: bool = True) -> dict[str, Any] | None:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(
+            self.url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with _NO_PROXY.open(req, timeout=25.0) as resp:
+            sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
+            if sid:
+                self.session_id = sid
+            if not expect_response or resp.status == 202:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not raw:
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/event-stream" in ctype or raw.startswith("event:") or raw.startswith("data:"):
+                last_json = None
+                for line in raw.splitlines():
+                    if line.startswith("data:"):
+                        p = line[5:].strip()
+                        if p:
+                            try:
+                                obj = json.loads(p)
+                                if isinstance(obj, dict):
+                                    last_json = obj
+                            except json.JSONDecodeError:
+                                pass
+                return last_json
+            return json.loads(raw)
+
+    def _ensure_init(self) -> None:
+        if self.session_id:
+            return
+        self._req_id += 1
+        self._post(
+            {
+                "jsonrpc": "2.0",
+                "id": self._req_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "proto-memport", "version": "0.2.0"},
+                },
+            }
+        )
+        self._post(
+            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+            expect_response=False,
+        )
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        with self._lock:
+            for attempt in range(2):
+                try:
+                    self._ensure_init()
+                    self._req_id += 1
+                    res = self._post(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": self._req_id,
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments},
+                        }
+                    )
+                    if not res:
+                        raise RuntimeError("Empty MCP response")
+                    if "error" in res:
+                        raise RuntimeError(str(res["error"]))
+                    result = res.get("result", {})
+                    texts = [
+                        c.get("text", "")
+                        for c in result.get("content", [])
+                        if isinstance(c, dict) and c.get("type") == "text"
+                    ]
+                    joined = "\n".join(texts).strip()
+                    if result.get("isError"):
+                        raise RuntimeError(joined)
+                    self._last_error = ""
+                    return joined
+                except Exception as exc:
+                    self._last_error = str(exc)
+                    if attempt == 0 and "rate limit" not in str(exc).lower():
+                        self.session_id = None
+                        continue
+                    raise
+
+    def get_membox_pool(self, force: bool = False) -> tuple[dict[str, dict[str, Any]], str]:
+        now = time.monotonic()
+        if not force and (now - self._cache_pool_ts) < 10.0:
+            return dict(self._cache_pool), self._last_error
+        try:
+            text = self.call_tool("membox_list", {})
+            parsed: dict[str, dict[str, Any]] = {}
+            for line in text.splitlines():
+                m = re.search(
+                    r"'([^']+)'\s+role=(\S+)\s+n_patterns=(\d+)\s+lock_holder=(\S+)\s+acquires=(\d+)",
+                    line,
+                )
+                if m:
+                    cid = m.group(1)
+                    parsed[cid] = {
+                        "cart_id": cid,
+                        "role": None if m.group(2) == "None" else m.group(2),
+                        "n_patterns": int(m.group(3)),
+                        "lock_holder": m.group(4),
+                        "acquires": int(m.group(5)),
+                        "mounted": True,
+                    }
+            self._cache_pool = parsed
+            self._cache_pool_ts = now
+            return dict(parsed), ""
+        except Exception as exc:
+            self._cache_pool_ts = now
+            return dict(self._cache_pool), str(exc)
+
+    def ensure_mounted(self, cart_id: str, role: str = "memport_agent") -> bool:
+        pool, _ = self.get_membox_pool()
+        if cart_id in pool:
+            return True
+        cpath = resolve_cart_file(cart_id)
+        if not cpath or not cpath.exists():
+            return False
+        self.call_tool(
+            "membox_mount",
+            {"cart_id": cart_id, "cart_path": str(cpath), "role": role},
+        )
+        self._cache_pool_ts = 0.0
+        return True
+
+    def create_and_mount_cart(self, cart_id: str, briefing: str = "") -> dict[str, Any]:
+        """Create a missing cartridge via Membot create_cartridge (never routing around refusals)."""
+        existing = resolve_cart_file(cart_id)
+        if existing and existing.exists():
+            self.ensure_mounted(cart_id)
+            return {"cart_id": cart_id, "ok": True, "already_exists": True, "message": "Already exists and mounted."}
+        raw = self.call_tool("create_cartridge", {"name": cart_id, "briefing": briefing})
+        ok = '"status": "ok"' in raw or '"status":"ok"' in raw or "draft 1" in raw.lower()
+        if ok:
+            self._cache_pool_ts = 0.0
+            try:
+                self.ensure_mounted(cart_id)
+            except Exception:
+                pass
+        return {"cart_id": cart_id, "ok": ok, "already_exists": False, "message": raw}
+
+    def imprint(
+        self,
+        *,
+        cart_id: str,
+        text: str,
+        agent_id: str,
+        tags: str,
+        reasoning: str,
+        origin: str = "agent",
+    ) -> str:
+        if not self.ensure_mounted(cart_id):
+            raise RuntimeError(f"Cartridge '{cart_id}' does not exist in cartridges/ yet.")
+        out = self.call_tool(
+            "membox_imprint",
+            {
+                "cart_id": cart_id,
+                "text": text,
+                "agent_id": agent_id,
+                "tags": tags,
+                "reasoning": reasoning,
+                "origin": origin,
+                "timeout_ms": 10000,
+            },
+        )
+        self._cache_pool_ts = 0.0
+        return out
+
+    def get_recent_via_status(self, cart_id: str) -> dict[str, Any]:
+        raw = self.call_tool("membox_status", {"cart_id": cart_id})
+        total = 0
+        m_pat = re.search(r"Patterns:\s*(\d+)", raw)
+        if m_pat:
+            total = int(m_pat.group(1))
+        passages: list[dict[str, Any]] = []
+        for line in raw.splitlines():
+            m = re.match(r"^\s*\[([^\]]+)\]\s+(\S+)\s+(?:→|->)\s+addr=(\d+):\s*(.*)$", line)
+            if m:
+                passages.append(
+                    {
+                        "idx": int(m.group(3)),
+                        "text": m.group(4).strip(),
+                        "agent_id": m.group(2).strip(),
+                        "written_at": m.group(1).strip(),
+                        "origin": "membot-mcp",
+                        "tags": ["via:membox_status"],
+                        "reasoning": "Read via Membot MCP fallback (direct .cart.npz ACL restricted). Use Search above for full query hits.",
+                    }
+                )
+        passages.reverse()
+        return {
+            "cart_id": cart_id,
+            "exists": True,
+            "via_mcp_fallback": True,
+            "total": total,
+            "passages": passages,
+        }
+
+    def search_membox(self, cart_id: str, query: str, top_k: int = 8) -> dict[str, Any]:
+        self.ensure_mounted(cart_id, role="memport_view")
+        raw = self.call_tool(
+            "membox_search",
+            {
+                "cart_id": cart_id,
+                "query": query,
+                "top_k": top_k,
+                "agent_id": "memport-dashboard",
+            },
+        )
+        meta: dict[str, Any] = {}
+        body = raw
+        if raw.startswith("MEMBOT-META "):
+            first, _, rest = raw.partition("\n")
+            try:
+                meta = json.loads(first[len("MEMBOT-META ") :].strip())
+            except json.JSONDecodeError:
+                pass
+            body = rest.strip()
+
+        # Enrich ranked search hits with full text, tags & Membot "Why Note" (reasoning) when readable!
+        hits: list[dict[str, Any]] = []
+        raw_results = meta.get("results") if isinstance(meta.get("results"), list) else []
+        if raw_results:
+            idx_map: dict[int, dict[str, Any]] = {}
+            try:
+                direct = read_cart_passages_direct(cart_id, limit=400)
+                for p in direct.get("passages") or []:
+                    idx_map[int(p["idx"])] = p
+            except Exception:
+                pass
+            # Also parse snippet lines from body as fallback if .cart.npz ACL restricts direct read
+            snip_map: dict[int, str] = {}
+            for m_sn in re.finditer(r"#\d+\s+\[#(\d+)\]\s+\[[0-9.]+\]\s*(.*)", body):
+                snip_map[int(m_sn.group(1))] = m_sn.group(2).strip()
+            for r in raw_results:
+                pid = int(r.get("id", -1))
+                full_p = idx_map.get(pid) or {}
+                hits.append({
+                    "idx": pid,
+                    "score": round(float(r.get("score") or 0.0), 3),
+                    "agent_id": full_p.get("agent_id") or r.get("agent") or "",
+                    "written_at": full_p.get("written_at") or r.get("written_at") or "",
+                    "text": full_p.get("text") or snip_map.get(pid) or "",
+                    "reasoning": full_p.get("reasoning") or "",
+                    "tags": full_p.get("tags") or [],
+                })
+        return {"meta": meta, "raw": body, "hits": hits}
+
+
+BRIDGE = MembotBridge(DEFAULT_MEMBOT_URL)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DIRECT READ-ONLY .CART.NPZ INSPECTOR
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CART_READ_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def resolve_cart_file(cart_id: str) -> Path | None:
+    if not cart_id or "/" in cart_id or "\\" in cart_id or ".." in cart_id:
+        return None
+    for cand in (CARTRIDGES_DIR / f"{cart_id}.cart.npz", CARTRIDGES_DIR / f"{cart_id}.npz"):
+        if cand.exists():
+            return cand
+    return None
+
+
+def list_disk_carts() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not CARTRIDGES_DIR.exists():
+        return out
+    for p in sorted(CARTRIDGES_DIR.glob("*.cart.npz")):
+        cid = p.name[: -len(".cart.npz")]
+        st = p.stat()
+        count = None
+        manifest = CARTRIDGES_DIR / f"{cid}.cart_manifest.json"
+        if manifest.exists():
+            try:
+                mdata = json.loads(manifest.read_text(encoding="utf-8"))
+                count = mdata.get("count")
+            except Exception:
+                pass
+        out[cid] = {
+            "cart_id": cid,
+            "file": p.name,
+            "size_kb": round(st.st_size / 1024.0, 1),
+            "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "manifest_count": count,
+        }
+    return out
+
+
+def read_cart_passages_direct(cart_id: str, limit: int = 30, offset: int = 0) -> dict[str, Any]:
+    cpath = resolve_cart_file(cart_id)
+    if not cpath or not cpath.exists():
+        return {"cart_id": cart_id, "exists": False, "total": 0, "passages": []}
+    if np is None:
+        return {"cart_id": cart_id, "exists": True, "error": "numpy not installed", "total": 0, "passages": []}
+
+    raw_bytes: bytes | None = None
+    last_exc: Exception | None = None
+    for attempt in range(5):
+        try:
+            raw_bytes = cpath.read_bytes()
+            break
+        except (PermissionError, OSError) as exc:
+            last_exc = exc
+            time.sleep(0.06 * (attempt + 1))
+
+    if raw_bytes is None:
+        cached = _CART_READ_CACHE.get(cart_id)
+        if cached:
+            return {**cached, "stale": True}
+        try:
+            return BRIDGE.get_recent_via_status(cart_id)
+        except Exception as mcp_exc:
+            return {
+                "cart_id": cart_id,
+                "exists": True,
+                "error": f"{last_exc} (MCP fallback: {mcp_exc})",
+                "total": 0,
+                "passages": [],
+            }
+
+    try:
+        with np.load(io.BytesIO(raw_bytes), allow_pickle=True) as data:
+            passages = data["passages"] if "passages" in data.files else []
+            total = len(passages)
+            meta_list: list[dict[str, Any]] = []
+            if "per_pattern_meta" in data.files:
+                raw_meta = data["per_pattern_meta"]
+                try:
+                    val = raw_meta.item() if getattr(raw_meta, "ndim", 0) == 0 else raw_meta
+                    if isinstance(val, str) and val.strip():
+                        parsed = json.loads(val)
+                        if isinstance(parsed, list):
+                            meta_list = parsed
+                    elif isinstance(val, list):
+                        meta_list = val
+                except Exception:
+                    pass
+
+            indices = list(range(total - 1, -1, -1))
+            sliced = indices[offset : offset + limit]
+            rows = []
+            for idx in sliced:
+                m = meta_list[idx] if idx < len(meta_list) and isinstance(meta_list[idx], dict) else {}
+                rows.append(
+                    {
+                        "idx": idx,
+                        "text": str(passages[idx]),
+                        "agent_id": m.get("agent_id", ""),
+                        "written_at": m.get("written_at", ""),
+                        "origin": m.get("origin", ""),
+                        "tags": m.get("tags", []),
+                        "reasoning": m.get("reasoning", ""),
+                    }
+                )
+            res = {
+                "cart_id": cart_id,
+                "exists": True,
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "passages": rows,
+            }
+            if offset == 0:
+                _CART_READ_CACHE[cart_id] = res
+            return res
+    except Exception as exc:
+        cached = _CART_READ_CACHE.get(cart_id)
+        if cached:
+            return {**cached, "stale": True}
+        return {"cart_id": cart_id, "exists": True, "error": str(exc), "total": 0, "passages": []}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LIVE LOCAL OLLAMA PILOT ENGINE (LAUNCHES REAL FLIGHTS FROM [TAKE OFF])
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ACTIVE_FLIGHTS: dict[str, threading.Thread] = {}
+_FLIGHTS_LOCK = threading.Lock()
+
+
+def _model_slug(model: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", (model or DEFAULT_MODEL).replace(":", "-")).strip("-").lower()
+
+
+def _gather_recent_passages_text(cart_id: str, limit: int = 8) -> str:
+    data = read_cart_passages_direct(cart_id, limit=limit)
+    rows = data.get("passages") or []
+    # Use direct .cart.npz passages when full untruncated text is readable
+    if rows and not data.get("via_mcp_fallback"):
+        blocks = []
+        for p in rows:
+            why = (p.get("reasoning") or "").strip()
+            why_line = f"\nWhy Note: {why}" if why else ""
+            blocks.append(
+                f"[{cart_id}#{p['idx']} | by {p.get('agent_id') or 'unknown'} | {str(p.get('written_at',''))[:19]}]{why_line}\n"
+                f"{str(p.get('text',''))[:2400]}"
+            )
+        return "\n\n---\n\n".join(blocks)
+
+    # Fallback when .cart.npz is ACL-restricted (via_mcp_fallback only returns 1-line previews)
+    # or the cart hasn't been created on 8250 yet: pull full local deliverables / flight_log outputs.
+    local_blocks: list[str] = []
+    with _DB_LOCK, get_db() as conn:
+        deliv_rows = conn.execute(
+            "SELECT * FROM deliverables WHERE cart_id = ? ORDER BY id DESC LIMIT ?",
+            (cart_id, limit),
+        ).fetchall()
+        if deliv_rows:
+            for d in deliv_rows:
+                ref = d["result_ref"] or f"{cart_id}/deliverable#{d['id']}"
+                local_blocks.append(
+                    f"[{ref} | by {d['agent_id'] or d['bay_id']} | {str(d['created_at'])[:19]}]\n"
+                    f"{str(d['text'])[:2400]}"
+                )
+        else:
+            bay_rows = conn.execute("SELECT bay_id FROM bays WHERE cart_id = ?", (cart_id,)).fetchall()
+            bay_ids = [r["bay_id"] for r in bay_rows]
+            if bay_ids:
+                placeholders = ",".join("?" for _ in bay_ids)
+                log_rows = conn.execute(
+                    f"""
+                    SELECT id, bay_id, detail, created_at
+                      FROM flight_log
+                     WHERE bay_id IN ({placeholders}) AND phase = 'MODEL_OUTPUT' AND detail != ''
+                     ORDER BY id DESC LIMIT ?
+                    """,
+                    (*bay_ids, limit),
+                ).fetchall()
+                for lg in log_rows:
+                    txt = str(lg["detail"] or "")
+                    if "\nOUTPUT:\n" in txt:
+                        txt = txt.split("\nOUTPUT:\n", 1)[1].strip()
+                    if txt:
+                        local_blocks.append(
+                            f"[{cart_id} (flight_log#{lg['id']}) | by {lg['bay_id']} | {str(lg['created_at'])[:19]}]\n"
+                            f"{txt[:2400]}"
+                        )
+    if local_blocks:
+        return "\n\n---\n\n".join(local_blocks)
+
+    if rows:
+        blocks = []
+        for p in rows:
+            blocks.append(
+                f"[{cart_id}#{p['idx']} | by {p.get('agent_id') or 'unknown'} | {str(p.get('written_at',''))[:19]}]\n"
+                f"{str(p.get('text',''))[:2400]}"
+            )
+        return "\n\n---\n\n".join(blocks)
+    return ""
+
+
+def _latest_journalist_draft_text() -> tuple[str, str]:
+    """Return (filename, markdown_text) of the newest newsroom-post-*.md for cumulative editing."""
+    if not DRAFTS_DIR.exists():
+        return "", ""
+    posts = sorted(DRAFTS_DIR.glob("newsroom-post-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not posts:
+        return "", ""
+    newest = posts[0]
+    try:
+        return newest.name, newest.read_text(encoding="utf-8", errors="replace")[:3500]
+    except Exception:
+        return "", ""
+
+
+def _list_published_headlines(limit: int = 12) -> str:
+    """Compact archive list of already-published drafts so fresh passes never rewrite old stories."""
+    if not DRAFTS_DIR.exists():
+        return ""
+    posts = sorted(DRAFTS_DIR.glob("newsroom-post-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    lines: list[str] = []
+    for p in posts:
+        try:
+            meta = _parse_draft_meta(p)
+            lines.append(f"- \"{meta['title']}\" (file: {p.name}, date: {meta['date_day']})")
+        except Exception:
+            continue
+    return "\n".join(lines)
+
+
+def _find_requested_draft(cue_blob: str) -> tuple[str, str]:
+    """Return (filename, markdown_text) ONLY when the cue explicitly targets a specific draft or asks to revise/show the previous article."""
+    if not DRAFTS_DIR.exists():
+        return "", ""
+    m_file = re.search(r"(newsroom-post-[0-9_-]+\.md)", cue_blob)
+    if m_file:
+        target = DRAFTS_DIR / m_file.group(1)
+        if target.exists():
+            return target.name, target.read_text(encoding="utf-8", errors="replace")[:4500]
+    if re.search(r"\b(revise|edit|extend|expand|polish|update|continue|show me|paste|again)\b.{0,40}\b(draft|article|post|piece|story)\b", cue_blob, flags=re.I) or re.search(r"\b(previous|last|current)\s+(draft|article|post)\b", cue_blob, flags=re.I):
+        return _latest_journalist_draft_text()
+    return "", ""
+
+
+def _is_tower_bay(bay_id: str) -> bool:
+    with _DB_LOCK, get_db() as conn:
+        row = conn.execute("SELECT is_tower FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+        return bool(row and row["is_tower"])
+
+
+def _execute_bay_flight(
+    bay_id: str,
+    mission: str = "",
+    ticket_id: int | None = None,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    num_predict_override: int | None = None,
+    team_id: str = "",
+    cycle_id: str = "",
+) -> None:
+    t_start = time.monotonic()
+    acked_cue_ids: list[int] = []
+    ticket: dict[str, Any] | None = None
+    try:
+        with _DB_LOCK, get_db() as conn:
+            bay_row = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+            if not bay_row:
+                return
+            bay = dict(bay_row)
+            if bay.get("is_tower"):
+                return
+            bay_team_target = f"team:{bay.get('team_id')}" if bay.get("team_id") else "__no_team__"
+            open_cues = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM comms
+                     WHERE (to_agent = ? OR to_agent = ? OR to_agent = ? OR to_agent = 'all')
+                       AND status = 'open'
+                     ORDER BY id ASC LIMIT 10
+                    """,
+                    (bay_id, bay["agent_id"], bay_team_target),
+                ).fetchall()
+            ]
+            if ticket_id is not None:
+                trow = conn.execute("SELECT * FROM tickets WHERE id = ?", (ticket_id,)).fetchone()
+                if trow:
+                    ticket = dict(trow)
+            for c in open_cues:
+                if c["to_agent"] in (bay_id, bay["agent_id"]):
+                    conn.execute("UPDATE comms SET status = 'ack', updated_at = ? WHERE id = ?", (utc_now(), c["id"]))
+                    acked_cue_ids.append(int(c["id"]))
+            conn.commit()
+
+        model = bay.get("model") or DEFAULT_MODEL
+        if model.startswith("external/"):
+            update_bay_fields(bay_id, status="HOLDING", ticker="External harness bay — switch model to a local pilot to fly")
+            append_flight_log(bay_id, "PREFLIGHT", "Bay uses external harness model; local Ollama pilot skipped.", level="WARN")
+            return
+
+        role = (bay.get("role") or "generalist").lower()
+        cart_id = bay.get("cart_id") or bay_id
+        agent_id = f"{_model_slug(model)}/{bay_id}"
+        eff_tid = team_id or (bay.get("team_id") or "")
+        bay_tools = get_bay_tools(bay)
+        visible_resources = get_visible_resources_for_bay(bay_id, eff_tid) if "resources_read" in bay_tools else []
+        fuel_preset, num_predict = resolve_fuel_tokens(
+            None if num_predict_override else bay.get("fuel_preset"),
+            num_predict_override if num_predict_override else bay.get("num_predict"),
+        )
+
+        update_bay_fields(
+            bay_id,
+            status="IN_FLIGHT",
+            agent_id=agent_id,
+            ticker=f"Preflight: gathering carts & cues ({model} · {fuel_preset} {num_predict} tok)...",
+        )
+        append_flight_log(
+            bay_id,
+            "TAKEOFF",
+            f"Flight launched with {model} (role={role}, cart={cart_id}, fuel={fuel_preset}/{num_predict}tok"
+            + (f", team={team_id}" if team_id else "")
+            + ")",
+        )
+
+        cue_lines = []
+        if mission:
+            cue_lines.append(f"[DIRECT LAUNCH BRIEF] {mission}")
+        if ticket:
+            cue_lines.append(f"[JOB TICKET #{ticket['id']} · {ticket['condition'].upper()}] {ticket['title']}\n{ticket['body']}")
+        for c in open_cues:
+            cue_lines.append(
+                f"[COMMS #{c['id']} · {c['kind'].upper()} · {c['condition'].upper()} from {c['from_agent']}] {c['text']}"
+                + (f" (ref: {c['ref']})" if c.get("ref") else "")
+            )
+        if not cue_lines:
+            if role == "researcher":
+                cue_lines.append("Scan today's live AI headlines and summarize the 4 most substantive stories with exact URLs and concrete takeaways.")
+            elif role == "analyst":
+                cue_lines.append("Review the latest stories in newsroom-research, rank the Top 3, connect them to industry trends, and hand off a sharp editorial angle to ai-journalist.")
+            elif role == "journalist":
+                cue_lines.append("Draft a thorough, engaging AI Newsroom article in Markdown grounded in newsroom-research and newsroom-analysis, citing exact URLs and Membox references.")
+            else:
+                cue_lines.append("Review your assigned cart and produce a crisp, actionable synthesis with next steps.")
+
+        context_blocks: list[str] = []
+        hot_topics: list[str] = [role, model, f"fuel:{fuel_preset}"]
+
+        # Detect Discord-style Chat Room @mention replies & capture exact origin channel
+        m_chat_origin = re.match(r"^\[CHAT #([^\s\]]+)", mission.strip())
+        is_chat_reply = bool(m_chat_origin)
+        chat_origin_chan = m_chat_origin.group(1).strip() if m_chat_origin else ""
+
+        # Load Team metadata (Shared Team Blackboard Cart + Masthead) if bay belongs to a team
+        team_shared_cart = ""
+        team_masthead = ""
+        if eff_tid:
+            with _DB_LOCK, get_db() as conn:
+                tmeta = conn.execute("SELECT masthead, shared_cart_id FROM teams WHERE team_id = ?", (eff_tid,)).fetchone()
+                if tmeta:
+                    team_masthead = (tmeta["masthead"] or "").strip()
+                    team_shared_cart = (tmeta["shared_cart_id"] or "").strip()
+
+        # Inject recent Chat Room messages when replying inside a channel so pilots actually hear teammates!
+        if is_chat_reply and chat_origin_chan:
+            with _DB_LOCK, get_db() as conn:
+                recent_chat = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 7",
+                        (chat_origin_chan,),
+                    ).fetchall()
+                ]
+            recent_chat.reverse()
+            if recent_chat:
+                chat_hist = "\n".join(
+                    f"[{m['created_at'][11:19]}Z] {m['sender']}" + (f" ({m['model']})" if m.get("model") else "") + f": {m['text'][:450]}"
+                    for m in recent_chat
+                )
+                context_blocks.append(f"=== RECENT CHAT ROOM CONVERSATION (#{chat_origin_chan}) ===\n{chat_hist[:2400]}")
+                hot_topics.append(f"chat:#{chat_origin_chan}")
+
+        # Optional Shared Team Blackboard Cart read at preflight
+        if team_shared_cart and "membox_read" in bay_tools:
+            sb_text = _gather_recent_passages_text(team_shared_cart, limit=2)[:2000]
+            if sb_text:
+                context_blocks.append(f"=== SHARED TEAM BLACKBOARD ({team_shared_cart}) ===\n{sb_text}")
+                record_hot_touch(bay_id, team_shared_cart, 0, "Read shared team blackboard")
+                hot_topics.append(team_shared_cart)
+
+        # Targeted Semantic Episodic Recall via Membot membox_search (prevents prompt bloat as carts grow!)
+        if "membox_read" in bay_tools and cue_lines:
+            q_seed = re.sub(r"\[[^\]]+\]", "", " ".join(cue_lines[:2])).strip()[:160]
+            if len(q_seed) >= 12 and resolve_cart_file(cart_id):
+                try:
+                    sr = BRIDGE.search_membox(cart_id, q_seed, top_k=3)
+                    shits = [h for h in (sr.get("hits") or []) if float(h.get("score") or 0) >= 0.42]
+                    if shits:
+                        recall_lines = []
+                        for h in shits[:3]:
+                            why_s = f" | Why: {h['reasoning'][:140]}" if h.get("reasoning") else ""
+                            recall_lines.append(
+                                f"- [{cart_id}#{h['idx']} · score={h['score']} · by {h.get('agent_id') or 'agent'}{why_s}]\n  {str(h.get('text') or '')[:420]}"
+                            )
+                            record_hot_touch(bay_id, cart_id, int(h["idx"]), str(h.get("text") or "")[:120])
+                        context_blocks.append(
+                            f"=== SEMANTIC EPISODIC RECALL ({cart_id} · top-{len(shits)} via membox_search) ===\n"
+                            + "\n".join(recall_lines)
+                        )
+                        append_flight_log(bay_id, "EPISODIC_RECALL", f"Semantic recall on '{cart_id}' matched {len(shits)} passage(s) (top={shits[0]['score']})")
+                        hot_topics.append("episodic-recall")
+                except Exception:
+                    pass
+
+        # Role-specific upstream + OWN-CART continuity + PRIMARY-SOURCE READER (gated by bay_tools & team scope!)
+        cue_blob = "\n".join(cue_lines)
+        headlines: list[dict[str, str]] = []
+        is_newsroom = eff_tid in ("", "ai-newsroom") or bay_id in ("ai-researcher", "ai-analyst", "ai-journalist")
+        is_polymath = eff_tid == "polymath-lab" or bay_id.startswith("poly-")
+        pub_archive = _list_published_headlines(limit=12) if is_newsroom else ""
+
+        if is_polymath:
+            # Polymath Colloquium: keep the 5 domain specialists INDEPENDENT in Round 1 (anti-groupthink!),
+            # and have the Project Manager / PI Synthesizer gather ALL 5 specialists' latest deliverables!
+            if bay_id == "poly-pi":
+                update_bay_fields(bay_id, ticker="Gathering all 5 Polymath specialists' memos & citations...")
+                spec_ids = ("poly-linguist", "poly-aiml", "poly-physicist", "poly-math", "poly-music")
+                memo_blocks: list[str] = []
+                for sid in spec_ids:
+                    txt = _gather_recent_passages_text(sid, limit=1)[:2200]
+                    if txt:
+                        memo_blocks.append(f"--- SPECIALIST MEMO: {sid} ---\n{txt}")
+                        record_hot_touch(bay_id, sid, 0, f"PI read {sid} position memo")
+                if memo_blocks:
+                    context_blocks.append(
+                        f"=== ALL {len(memo_blocks)} DOMAIN SPECIALIST POSITION MEMOS (SYNTHESIZE CONVERGENCE, CLASHES & FALSIFIABILITY) ===\n\n"
+                        + "\n\n".join(memo_blocks)
+                    )
+                append_flight_log(bay_id, "MEMBOX_READ", f"PI gathered {len(memo_blocks)}/5 specialist position memos")
+                hot_topics.append(f"pi-synthesis:{len(memo_blocks)}/5")
+            else:
+                own_p = _gather_recent_passages_text(cart_id, limit=1)[:1500]
+                if own_p:
+                    context_blocks.append(f"=== OWN PRIOR POSITION NOTES ({cart_id}) ===\n{own_p}")
+                append_flight_log(bay_id, "MEMBOX_READ", f"Independent specialist preflight ({bay_id}, own prior={len(own_p)}c)")
+        elif role == "researcher" and "rss_wire" in bay_tools and not is_chat_reply:
+            eff_wire_tid = eff_tid or "ai-newsroom"
+            update_bay_fields(bay_id, ticker="Fetching team RSS Wire + checking published archive...")
+            q_hint = "AI LLM agent"
+            headlines = fetch_live_ai_headlines(q_hint, limit=18, team_id=eff_wire_tid)
+            src_names = sorted({h.get("source", "Wire") for h in headlines})
+            hl_text = "\n".join(
+                f"- [{h.get('source', 'Wire')}] {h['title']} | {h['url']} ({h['created_at']}"
+                + (f", {h['points']} pts, {h['comments']} comments" if h.get("points") else "")
+                + ")"
+                for h in headlines
+            )
+            context_blocks.append(
+                f"=== LIVE RSS NEWS WIRE ({' · '.join(src_names)}) ===\n{hl_text}"
+            )
+            if pub_archive:
+                context_blocks.append(
+                    f"=== ALREADY PUBLISHED ARTICLES (PICK FRESH, UNCOVERED STORIES — DO NOT REPEAT THESE TOPICS!) ===\n{pub_archive}"
+                )
+            own_prev = _gather_recent_passages_text(cart_id, limit=2)[:1500]
+            if own_prev:
+                context_blocks.append(
+                    f"=== OWN PRIOR RESEARCH ({cart_id}, latest 2 — pick DIFFERENT stories/angles from what you already filed!) ===\n{own_prev}"
+                )
+            append_flight_log(bay_id, "WEB_FETCH", f"Fetched {len(headlines)} live stories across {len(src_names)} sources (own prior={len(own_prev)}c)", detail=hl_text)
+            hot_topics.extend(["rss-wire", q_hint])
+        elif role == "analyst" and is_newsroom:
+            update_bay_fields(bay_id, ticker="Reading latest newsroom-research + checking archive...")
+            up = _gather_recent_passages_text("newsroom-research", limit=1 if cycle_id else 3)
+            own_a = _gather_recent_passages_text(cart_id, limit=1)[:1400]
+            if up:
+                context_blocks.append(f"=== UPSTREAM CART: newsroom-research (LATEST PASS — FOCUS ON THESE NEW STORIES!) ===\n{up}")
+                record_hot_touch(bay_id, "newsroom-research", 0, "Analyst read upstream leads")
+                hot_topics.append("newsroom-research")
+            else:
+                context_blocks.append("=== UPSTREAM CART: newsroom-research ===\n(No passages yet — analyze from the direct brief/cues.)")
+            if pub_archive:
+                context_blocks.append(
+                    f"=== ALREADY PUBLISHED ARTICLES (CHOOSE A FRESH THESIS — DO NOT REHASH THESE!) ===\n{pub_archive}"
+                )
+            if own_a:
+                context_blocks.append(f"=== OWN PRIOR ANALYSIS ({cart_id}, latest 1 — avoid repeating prior essay angle) ===\n{own_a}")
+                hot_topics.append(cart_id)
+            append_flight_log(bay_id, "MEMBOX_READ", f"Loaded upstream research ({len(up)}c) + own prior analysis ({len(own_a)}c)")
+        elif role == "journalist" and is_newsroom:
+            update_bay_fields(bay_id, ticker="Loading fresh leads & checking revision target...")
+            up_r = _gather_recent_passages_text("newsroom-research", limit=1 if cycle_id else 2)[:3500]
+            up_a = _gather_recent_passages_text("newsroom-analysis", limit=1 if cycle_id else 2)[:3500]
+            rev_name, rev_text = _find_requested_draft(cue_blob)
+            if up_r:
+                context_blocks.append(f"=== UPSTREAM CART: newsroom-research (exact source URLs for THIS article) ===\n{up_r}")
+                record_hot_touch(bay_id, "newsroom-research", 0, "Journalist cited source leads")
+                hot_topics.append("newsroom-research")
+            if up_a:
+                context_blocks.append(f"=== UPSTREAM CART: newsroom-analysis (THIS pass's thesis) ===\n{up_a}")
+                record_hot_touch(bay_id, "newsroom-analysis", 0, "Journalist pulled analyst synthesis")
+                hot_topics.append("newsroom-analysis")
+            if rev_name and rev_text:
+                context_blocks.append(
+                    f"=== TARGET DRAFT TO REVISE / SHOW (drafts/{rev_name}) ===\n{rev_text}"
+                )
+                hot_topics.append(f"revise:{rev_name[:22]}")
+            else:
+                # Clean canvas for brand-new article — prevent sticky-buffer bleed-over from earlier published posts!
+                if pub_archive:
+                    context_blocks.append(
+                        f"=== ALREADY PUBLISHED ARTICLES (CLEAN CANVAS — WRITE A BRAND-NEW BLOG POST ON TODAY'S FRESH UPSTREAM LEADS; DO NOT REWRITE THESE!) ===\n{pub_archive}"
+                    )
+                hot_topics.append("fresh-article")
+            append_flight_log(
+                bay_id,
+                "MEMBOX_READ",
+                f"Loaded upstream carts (research={len(up_r)}c, analysis={len(up_a)}c, mode={'revise:'+rev_name if rev_name else 'clean-canvas'})",
+            )
+        else:
+            own = _gather_recent_passages_text(cart_id, limit=4)
+            if own:
+                context_blocks.append(f"=== OWN CART: {cart_id} ===\n{own}")
+
+        # Live Weather lookup (when permitted by tool allowlist and cue asks for weather)
+        if "weather" in bay_tools:
+            w_loc = _extract_weather_location(cue_blob)
+            if w_loc:
+                try:
+                    update_bay_fields(bay_id, ticker=f"Fetching live weather forecast for {w_loc}...")
+                    wres = fetch_weather_forecast(w_loc, days=7)
+                    context_blocks.append(f"=== LIVE WEATHER FORECAST (Open-Meteo · {wres['url']}) ===\n{wres['text']}")
+                    append_flight_log(bay_id, "WEATHER_FETCH", f"Fetched 7-day forecast for {wres['location']}", detail=wres["text"])
+                    hot_topics.append(f"weather:{w_loc[:20]}")
+                except Exception as exc:
+                    append_flight_log(bay_id, "WEATHER_WARN", f"Weather fetch failed for '{w_loc}': {exc}", level="WARN")
+
+        # Live Academic Paper Search (arXiv Atom API + OpenAlex Works API, gated by 'paper_search' allowlist!)
+        if "paper_search" in bay_tools and not is_chat_reply:
+            pq = _build_paper_search_query(bay_id, bay["label"], mission, cue_blob)
+            if pq:
+                try:
+                    update_bay_fields(bay_id, ticker=f"Searching arXiv & OpenAlex: {pq[:46]}...")
+                    pres = fetch_academic_papers(pq, limit=6)
+                    if pres.get("text"):
+                        context_blocks.append(
+                            "=== VERIFIED ACADEMIC LITERATURE (arXiv + OpenAlex — CITE ONLY VERIFIED TITLES & URLs/DOIs BELOW!) ===\n"
+                            + pres["text"]
+                        )
+                        append_flight_log(bay_id, "PAPER_SEARCH", f"Retrieved {len(pres['papers'])} verified papers from arXiv/OpenAlex", detail=pres["text"])
+                        hot_topics.append("arxiv+openalex")
+                except Exception as exc:
+                    append_flight_log(bay_id, "PAPER_SEARCH_WARN", f"Paper search skipped: {exc}", level="WARN")
+
+        # Live General Web Search (Wikipedia + Web/HN, gated by 'web_search' allowlist!)
+        if "web_search" in bay_tools:
+            ws_q = _extract_web_search_query(mission, cue_blob, role, is_chat_reply)
+            if ws_q:
+                try:
+                    update_bay_fields(bay_id, ticker=f"Web searching: {ws_q[:48]}...")
+                    ws_res = fetch_web_search(ws_q, limit=5)
+                    if ws_res.get("text"):
+                        context_blocks.append(f"=== LIVE WEB SEARCH RESULTS (Wikipedia + Web/HN) ===\n{ws_res['text']}")
+                        append_flight_log(bay_id, "WEB_SEARCH", f"Searched '{ws_q[:48]}' ({len(ws_res['results'])} results)", detail=ws_res["text"])
+                        hot_topics.append(f"search:{ws_q[:20]}")
+                except Exception as exc:
+                    append_flight_log(bay_id, "WEB_SEARCH_WARN", f"Web search skipped for '{ws_q[:40]}': {exc}", level="WARN")
+
+        # Primary-Source Deep-Read (HN Item Comments + Membraine 8300 Web Reader) when permitted by tool allowlist!
+        primary_excerpts: list[str] = []
+        if "hn_comments" in bay_tools:
+            hn_ids = list(dict.fromkeys(re.findall(r"(?:item\?id=|HN item\s+#?)(\d{6,10})", cue_blob, flags=re.I)))
+            for hid in hn_ids[:2]:
+                try:
+                    update_bay_fields(bay_id, ticker=f"Reading HN comment thread #{hid}...")
+                    hres = fetch_hn_item_comments(hid, max_comments=10)
+                    primary_excerpts.append(hres["text"])
+                    append_flight_log(bay_id, "PRIMARY_READ", f"Read HN item #{hid} ({hres['comments_read']} comments)", detail=hres["text"])
+                    hot_topics.append(f"hn:{hid}")
+                except Exception as exc:
+                    append_flight_log(bay_id, "PRIMARY_WARN", f"HN item #{hid} fetch failed: {exc}", level="WARN")
+
+        if "membraine_read" in bay_tools:
+            target_urls: list[str] = []
+            # Priority 1: explicit URLs mentioned in incoming orders/cues (excluding HN items already read above)
+            for u in re.findall(r"https?://[^\s<>\"')]+", cue_blob):
+                u_clean = u.rstrip(".,;:!?")
+                if "news.ycombinator.com/item" not in u_clean and u_clean not in target_urls:
+                    target_urls.append(u_clean)
+            # Priority 2: visible URL resources assigned to this bay/team
+            for r in visible_resources:
+                if r["kind"] == "url" and r["uri"].startswith("http") and r["uri"] not in target_urls:
+                    target_urls.append(r["uri"])
+            # Priority 3: top 2 freshest non-HN stories from the RSS wire (for researcher)
+            if role == "researcher" and len(target_urls) < 2:
+                for h in headlines:
+                    u = (h.get("url") or "").strip()
+                    if u.startswith("http") and "news.ycombinator.com/item" not in u and u not in target_urls:
+                        target_urls.append(u)
+                    if len(target_urls) >= 2:
+                        break
+
+            if target_urls and MEMBRAINE.check_health():
+                for u in target_urls[:2]:
+                    try:
+                        update_bay_fields(bay_id, ticker=f"Membraine deep-reading {u[:52]}...")
+                        mres = MEMBRAINE.fetch_article(u, max_chars=2200)
+                        if mres["text"]:
+                            hdr = f"[PRIMARY SOURCE via Membraine | {mres['title'] or u} | {u} | threats={mres['threats_count']}]"
+                            primary_excerpts.append(f"{hdr}\n{mres['text']}")
+                            append_flight_log(
+                                bay_id,
+                                "PRIMARY_READ",
+                                f"Membraine read {mres['title'] or u[:48]} ({len(mres['text'])}c, threats={mres['threats_count']})",
+                                detail=f"{hdr}\n{mres['text']}",
+                            )
+                            hot_topics.append("membraine-read")
+                    except Exception as exc:
+                        append_flight_log(bay_id, "MEMBRAINE_WARN", f"Membraine fetch skipped for {u[:60]}: {exc}", level="WARN")
+            elif target_urls:
+                append_flight_log(bay_id, "MEMBRAINE_WARN", "Membraine 8300 offline — using RSS/wire summaries only.", level="WARN")
+
+        if primary_excerpts:
+            context_blocks.append("=== PRIMARY-SOURCE FULL EXCERPTS (Verified via Membraine 8300 / HN API) ===\n" + "\n\n---\n\n".join(primary_excerpts))
+
+        res_ctx = _format_resources_context(visible_resources)
+        if res_ctx:
+            context_blocks.append(f"=== AUTHORIZED RESOURCES (Scoped to this bay/team) ===\n{res_ctx}")
+
+        # Build honest peer tool manifest so agents never ask a teammate to use a tool they don't have
+        peer_lines = []
+        with _DB_LOCK, get_db() as conn:
+            for prow in conn.execute("SELECT bay_id, role, tools_json FROM bays WHERE is_tower = 0 ORDER BY slot ASC").fetchall():
+                pt = get_bay_tools(dict(prow))
+                peer_lines.append(f"{prow['bay_id']}({prow['role']}): {', '.join(pt)}")
+
+        is_cf = model.startswith("cf/")
+        if not is_cf and _OLLAMA_LOCK.locked():
+            update_bay_fields(bay_id, status="HOLDING", ticker=f"Holding pattern — waiting for GPU ({model})...")
+            set_flight_progress(bay_id, phase="holding", pct=0, label=f"Holding pattern — waiting for GPU ({model})…", preview="")
+            append_flight_log(bay_id, "HOLDING_GPU", "Waiting for single-GPU inference lock")
+
+        poly_prompt = ""
+        if is_polymath and not is_chat_reply:
+            if bay_id == "poly-pi":
+                poly_prompt = (
+                    "POLYMATH COLLOQUIUM PI MANDATE: You are the Project Manager & Principal Investigator synthesizing 5 independent domain memos (Linguistics, AI/ML, Physics, Mathematics, Music Theory).\n"
+                    "Be rigorously objective — do NOT inflate poetic metaphors into false claims of isomorphism. Clearly distinguish where real mathematical/empirical alignment exists vs. where the analogy breaks down.\n"
+                    "Format your deliverable cleanly as a Markdown Working Paper Pre-Abstract with these exact sections:\n"
+                    "1. # Proposed Working Paper Title\n"
+                    "2. ## Structured Abstract (250–350 words: Motivation, Core Embedding Hypothesis, Key Fault Lines, Proposed Formalism, Expected Contribution)\n"
+                    "3. ## Cross-Disciplinary Convergence vs. Irreconcilable Clashes (concise Markdown table across all 5 disciplines)\n"
+                    "4. ## 3 Concrete Falsifiable Research Questions & Experimental Tests\n"
+                    "5. ## Verified Bibliography (ONLY cite papers whose exact title and arXiv/DOI URL appeared in the memos or VERIFIED ACADEMIC LITERATURE block; mark any unretrieved reference [NEEDS CITATION]).\n"
+                )
+            else:
+                poly_prompt = (
+                    f"POLYMATH COLLOQUIUM SPECIALIST MANDATE ({bay['label']}): You are a rigorous peer-reviewing scientist evaluating the hypothesis that Math, Physics, Language, and Music are projection surfaces of a shared hyperdimensional embedding manifold.\n"
+                    "ANTI-SYCOPHANCY RULE: Do NOT act as a cheerleader! Stress-test the idea honestly from your discipline's deepest formalisms.\n"
+                    "Structure your Position Memo with these 4 required sections:\n"
+                    "1. ## Real Formal Bridges in My Discipline (exact mathematical/computational structures & prior art)\n"
+                    "2. ## Where the Embedding Analogy BREAKS DOWN (hard counterexamples, metric cliffs, disanalogies)\n"
+                    "3. ## Concrete Morphism or Falsifiable Test (what formal or empirical test separates true structure from metaphor?)\n"
+                    "4. ## Verified Citations (ONLY cite papers whose exact title & URL/DOI appear in VERIFIED ACADEMIC LITERATURE; NEVER invent DOIs or authors — tag anything from memory as [NEEDS VERIFICATION]).\n"
+                )
+
+        system_prompt = (
+            f"You are {bay['label']} (bay_id={bay_id}, role={role}, model={model}) operating inside "
+            f"Memport Air Traffic Control over Membot persistent memory.\n"
+            + (f"TEAM PUBLICATION MASTHEAD: {team_masthead}\n" if team_masthead else "")
+            + poly_prompt
+            + f"YOUR AUTHORIZED TOOLS: {', '.join(bay_tools)}.\n"
+            f"PEER CAPABILITIES: {' | '.join(peer_lines)}. Only ask a peer to fetch URLs or HN comments if they actually hold membraine_read/hn_comments!\n"
+            f"Honor any [ENCOURAGE] cues (go deeper on current vector) and [ELABORATE] cues (broaden sideways).\n"
+            f"Be concise, factual, grounded in the provided sources/carts, and never fabricate URLs or unseen comment threads.\n"
+            f"HYPERLINK RULE: Whenever you name a project, company, repo, or news story whose exact URL appears in your provided sources/carts, "
+            f"format its first mention as a clickable Markdown hyperlink like [Project Name](exact_url) — and include a short 'Sources' link list at the bottom for articles/drafts. Only link exact URLs present in context.\n"
+            f"Note your output budget is {num_predict} tokens (preset={fuel_preset}) — pace your response to finish cleanly with a full conclusion.\n"
+            + (
+                f"You are replying directly in chat channel #{chat_origin_chan}. Speak naturally and directly to the user/team without adding HANDOFF_TO unless explicitly asked.\n"
+                if is_chat_reply
+                else (
+                    f"If you want to hand off or ask a follow-up question to another worker bay (ai-researcher, ai-analyst, ai-journalist), "
+                    f"end your response with one optional line:\n"
+                    f"HANDOFF_TO: <bay_id> | <one-sentence question or handoff note>"
+                )
+            )
+        )
+        user_prompt = (
+            f"Current UTC time: {utc_now()}\n\n"
+            f"=== ORDERS, TICKETS & STEERING CUES ===\n" + "\n\n".join(cue_lines) + "\n\n"
+            + ("\n\n".join(context_blocks) + "\n\n" if context_blocks else "")
+            + ("Reply cleanly in the chat room now:" if is_chat_reply else "Produce your high-signal deliverable now:")
+        )
+
+        chat_num_ctx = 4096 if is_chat_reply else (12288 if bay_id == "poly-pi" else 8192)
+        wants_full_article = is_chat_reply and bool(re.search(r"\b(article|draft|post|full|again|paste|show)\b", mission, flags=re.I))
+        eff_predict = min(num_predict, 2048 if wants_full_article else 1200) if is_chat_reply else num_predict
+        flight_timeout = max(420, int(eff_predict * 0.25))
+        if is_cf:
+            update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Parallel cloud flight ({model} · {fuel_preset} {eff_predict} tok)...")
+            set_flight_progress(bay_id, phase="loading", pct=0, label=f"Cloudflare flight ({model})…", preview="")
+            response_text, thinking_text, meta = call_cloudflare_pilot(
+                user_prompt,
+                model=model,
+                system=system_prompt,
+                num_predict=eff_predict,
+                timeout=120,
+            )
+        else:
+            update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Thinking & generating ({model} · {fuel_preset} {eff_predict} tok)...")
+            response_text, thinking_text, meta = call_ollama_pilot(
+                user_prompt,
+                model=model,
+                system=system_prompt,
+                ollama_url=ollama_url,
+                num_ctx=chat_num_ctx,
+                num_predict=eff_predict,
+                timeout=flight_timeout,
+                progress_cb=lambda info: set_flight_progress(bay_id, **info),
+            )
+        if not response_text:
+            raise RuntimeError(f"{model} returned empty response (done_reason={meta.get('done_reason')})")
+
+        thought_snip = (thinking_text[:320] + "...") if len(thinking_text) > 320 else thinking_text
+        update_bay_fields(
+            bay_id,
+            last_thought=thought_snip,
+            hot_json=json.dumps(hot_topics[:6], ensure_ascii=False),
+            ticker=f"Generated {len(response_text)} chars in {meta.get('elapsed_sec')}s — saving...",
+        )
+        append_flight_log(
+            bay_id,
+            "MODEL_OUTPUT",
+            f"{model} finished in {meta.get('elapsed_sec')}s ({meta.get('eval_count')} tok, fuel={fuel_preset}/{num_predict}, thinking={meta.get('thinking_chars')}c)",
+            detail=(f"THOUGHT:\n{thinking_text[:1500]}\n\nOUTPUT:\n{response_text[:8000]}" if thinking_text else response_text[:8000]),
+        )
+        if meta.get("done_reason") == "length":
+            append_flight_log(
+                bay_id,
+                "FUEL_CAP",
+                f"Hit token ceiling ({num_predict} tok). Switch this bay's Fuel preset to Feature (3072) or Custom for longer output.",
+                level="WARN",
+            )
+
+        # Extract optional HANDOFF_TO line
+        handoff_target = ""
+        handoff_msg = ""
+        clean_lines = []
+        for line in response_text.splitlines():
+            m_ho = re.match(r"^\s*HANDOFF_TO:\s*([a-zA-Z0-9._-]+)\s*\|\s*(.+)$", line)
+            if m_ho:
+                handoff_target = m_ho.group(1).strip()
+                handoff_msg = m_ho.group(2).strip()
+            else:
+                clean_lines.append(line)
+        deliverable = "\n".join(clean_lines).strip()
+
+        # Imprint deliverable to Membot cart (if cart exists on disk; otherwise save to flight log & note cleanly)
+        result_ref = ""
+        cpath = resolve_cart_file(cart_id)
+        if cpath and cpath.exists():
+            try:
+                imp_out = BRIDGE.imprint(
+                    cart_id=cart_id,
+                    text=deliverable[:7500],
+                    agent_id=agent_id,
+                    tags=f"memport,{role},bay:{bay_id},model:{_model_slug(model)}",
+                    reasoning=f"Live Proto-Memport flight deliverable from {bay['label']} ({model}).",
+                    origin="agent",
+                )
+                m_addr = re.search(r"local_addr=(\d+)", imp_out)
+                addr = int(m_addr.group(1)) if m_addr else 0
+                result_ref = f"{cart_id}#{addr}"
+                record_hot_touch(bay_id, cart_id, addr, deliverable[:140])
+                append_flight_log(bay_id, "MEMBOX_IMPRINT", f"Imprinted to {result_ref} ({agent_id})", detail=imp_out)
+            except Exception as imp_exc:
+                append_flight_log(bay_id, "MEMBOX_WARN", f"Imprint skipped: {imp_exc}", level="WARN")
+        else:
+            append_flight_log(
+                bay_id,
+                "MEMBOX_WARN",
+                f"Cart '{cart_id}' not created yet on 8250 (output saved to flight log / drafts).",
+                level="WARN",
+            )
+
+        # Optional Shared Team Blackboard Cart mirror (when configured on this team!)
+        if team_shared_cart and not is_chat_reply and "membox_write" in bay_tools:
+            sb_path = resolve_cart_file(team_shared_cart)
+            if sb_path and sb_path.exists():
+                try:
+                    sb_text = f"[{bay['label']} ({bay_id}) · {model} · {utc_now()}]\n{deliverable[:4000]}"
+                    sb_out = BRIDGE.imprint(
+                        cart_id=team_shared_cart,
+                        text=sb_text,
+                        agent_id=agent_id,
+                        tags=f"memport,team:{eff_tid},blackboard,{role}",
+                        reasoning=f"Shared Team Blackboard entry mirrored from {bay['label']} flight.",
+                        origin="agent",
+                    )
+                    m_sb = re.search(r"local_addr=(\d+)", sb_out)
+                    sb_addr = int(m_sb.group(1)) if m_sb else 0
+                    record_hot_touch(bay_id, team_shared_cart, sb_addr, deliverable[:120])
+                    append_flight_log(bay_id, "TEAM_BLACKBOARD", f"Mirrored summary to shared cart {team_shared_cart}#{sb_addr}")
+                except Exception as sb_exc:
+                    append_flight_log(bay_id, "TEAM_BLACKBOARD_WARN", f"Shared cart mirror skipped: {sb_exc}", level="WARN")
+
+        # Bays with draft_export automatically save a timestamped Markdown draft (+ .email.html) — skip for quick chat Q&A!
+        if ("draft_export" in bay_tools or role == "journalist" or bay_id in ("ai-journalist", "poly-pi")) and not is_chat_reply:
+            stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+            if is_polymath:
+                fname = f"polymath-abstract-{stamp}.md"
+            elif is_newsroom:
+                fname = f"newsroom-post-{stamp}.md"
+            else:
+                fname = f"{eff_tid or bay_id}-draft-{stamp}.md"
+            draft_path = DRAFTS_DIR / fname
+            draft_path.write_text(
+                f"<!-- Generated by {agent_id} via Proto-Memport ({utc_now()}) -->\n\n{deliverable}\n",
+                encoding="utf-8",
+            )
+            result_ref = result_ref or f"memport-proto/drafts/{draft_path.name}"
+            append_flight_log(bay_id, "DRAFT_SAVED", f"Saved Draft: {draft_path.name}")
+            if MD_TO_EMAIL and MD_TO_EMAIL.exists():
+                try:
+                    subprocess.run(
+                        [sys.executable, str(MD_TO_EMAIL), str(draft_path)],
+                        check=False,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+
+        # Resolve acknowledged cues, complete claimed ticket, save deliverable, and post any handoff/reply
+        now = utc_now()
+        with _DB_LOCK, get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO deliverables (bay_id, cart_id, agent_id, model, result_ref, text, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (bay_id, cart_id, agent_id, model, result_ref, deliverable[:12000], now),
+            )
+            for c in open_cues:
+                if c["to_agent"] in (bay_id, bay["agent_id"]):
+                    conn.execute("UPDATE comms SET status = 'resolved', updated_at = ? WHERE id = ?", (now, c["id"]))
+            if ticket:
+                conn.execute(
+                    "UPDATE tickets SET status = 'done', result_ref = ?, summary = ?, updated_at = ? WHERE id = ?",
+                    (result_ref, deliverable[:240], now, ticket["id"]),
+                )
+            # Post a summary reply to Comms Bus so Managing Editor sees the landing
+            conn.execute(
+                """
+                INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                VALUES (?, 'managing-editor', 'reply', 'blue', ?, ?, 'open', ?, ?)
+                """,
+                (
+                    bay_id,
+                    f"Landed ({meta.get('elapsed_sec')}s, {model}): {deliverable[:260]}{'...' if len(deliverable) > 260 else ''}",
+                    result_ref,
+                    now,
+                    now,
+                ),
+            )
+            if handoff_target and handoff_msg:
+                conn.execute(
+                    """
+                    INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                    VALUES (?, ?, 'handoff', 'yellow', ?, ?, 'open', ?, ?)
+                    """,
+                    (bay_id, handoff_target, handoff_msg, result_ref, now, now),
+                )
+            conn.execute(
+                """
+                UPDATE bays
+                   SET status = 'LANDED',
+                       ticker = ?,
+                       runs_count = runs_count + 1,
+                       last_run_sec = ?,
+                       updated_at = ?
+                 WHERE bay_id = ?
+                """,
+                (
+                    f"Landed ({meta.get('elapsed_sec')}s · {model})" + (f" → {result_ref}" if result_ref else ""),
+                    round(time.monotonic() - t_start, 2),
+                    now,
+                    bay_id,
+                ),
+            )
+            conn.commit()
+        if handoff_target and handoff_msg:
+            append_flight_log(bay_id, "HANDOFF", f"Posted handoff to {handoff_target}: {handoff_msg}")
+
+        # Mirror reply / landing summary cleanly into the exact Discord-style Team Chat Room channel
+        chat_chan = chat_origin_chan or (team_id or (bay.get("team_id") or "")).strip() or "job-board"
+        chat_cap = 4500 if is_chat_reply else 900
+        chat_snip = deliverable[:chat_cap] + (f"\n\n*(truncated at {chat_cap} chars — open Cart or Drafts for full text)*" if len(deliverable) > chat_cap else "")
+        post_chat_message(
+            chat_chan,
+            bay["label"],
+            f"{chat_snip}" + (f"\n\n*→ Handoff to `@{handoff_target}`: {handoff_msg}*" if handoff_target and handoff_msg else ""),
+            sender_kind="agent",
+            model=model,
+            ref=result_ref,
+        )
+
+        # Deterministic Team Relay continuation (skip on casual Chat @mentions!)
+        eff_team_id = team_id or (bay.get("team_id") or "")
+        if eff_team_id and not is_chat_reply:
+            _advance_team_relay(
+                finished_bay_id=bay_id,
+                team_id=eff_team_id,
+                cycle_id=cycle_id,
+                handoff_target=handoff_target,
+                handoff_msg=handoff_msg,
+                result_ref=result_ref,
+                ollama_url=ollama_url,
+            )
+    except Exception as exc:
+        # Automatic error recovery: roll back acknowledged cues & incomplete ticket to 'open' so nothing is lost on retry!
+        rolled_back = 0
+        try:
+            rb_now = utc_now()
+            with _DB_LOCK, get_db() as conn:
+                for cid in acked_cue_ids:
+                    cur = conn.execute(
+                        "UPDATE comms SET status = 'open', updated_at = ? WHERE id = ? AND status = 'ack'",
+                        (rb_now, cid),
+                    )
+                    rolled_back += cur.rowcount
+                if ticket:
+                    conn.execute(
+                        "UPDATE tickets SET status = 'open', claimed_by = '', updated_at = ? WHERE id = ? AND status = 'claimed'",
+                        (rb_now, ticket["id"]),
+                    )
+                conn.commit()
+        except Exception:
+            pass
+        rb_note = f" ({rolled_back} cue{'s' if rolled_back != 1 else ''} restored to open — click [↻ Retry])" if rolled_back else ""
+        update_bay_fields(bay_id, status="ERROR", ticker=f"Flight error: {str(exc)[:100]}{rb_note}")
+        append_flight_log(bay_id, "ERROR", f"{exc}{rb_note}", level="ERROR")
+        # If this bay errored during an active team cycle, release the team from stuck RUNNING state!
+        eff_err_tid = team_id or (bay.get("team_id") if "bay" in locals() and isinstance(bay, dict) else "")
+        if eff_err_tid:
+            try:
+                with _DB_LOCK, get_db() as conn:
+                    conn.execute(
+                        "UPDATE teams SET status = 'IDLE', pending_bay_id = '', active_cycle_id = '', updated_at = ? WHERE team_id = ? AND status IN ('RUNNING', 'HOLDING')",
+                        (utc_now(), eff_err_tid),
+                    )
+                    conn.commit()
+            except Exception:
+                pass
+        try:
+            err_chan = (
+                (chat_origin_chan if "chat_origin_chan" in locals() and chat_origin_chan else "")
+                or eff_err_tid
+                or "ai-newsroom"
+            )
+            avail = list_ollama_models(ollama_url)
+            sugg = " / ".join(avail[:2]) if avail else "an installed Ollama model"
+            post_chat_message(
+                err_chan,
+                "Flight Control",
+                f"⚠️ **{bay_id}** hit a flight error: `{str(exc)[:180]}` — click **↻ Retry Flight** on its bay card (or switch to `{sugg}` in its floating palette `❐`!).",
+                sender_kind="system",
+            )
+        except Exception:
+            pass
+    finally:
+        _FLIGHT_PROGRESS.pop(bay_id, None)
+        with _FLIGHTS_LOCK:
+            _ACTIVE_FLIGHTS.pop(bay_id, None)
+
+
+def _advance_team_relay(
+    *,
+    finished_bay_id: str,
+    team_id: str,
+    cycle_id: str,
+    handoff_target: str,
+    handoff_msg: str,
+    result_ref: str,
+    ollama_url: str,
+) -> None:
+    """Deterministically advance a Team cycle in AUTO/AUTOPILOT mode with Hold-at-Gate & bounded follow-ups."""
+    now = utc_now()
+    next_bay_id = ""
+    relay_reason = ""
+    gated_hold = False
+    cycle_completed = False
+    team_label = team_id
+    ap_post_action: tuple[str, int, int, str] | None = None
+
+    with _DB_LOCK, get_db() as conn:
+        trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+        if not trow:
+            return
+        team = dict(trow)
+        team_label = team["label"]
+        mode = (team.get("mode") or "manual").lower()
+        if mode == "manual":
+            return
+        # If triggered from an explicit cycle, verify cycle is still active; if standalone bay takeoff in AUTO, start implicit pass
+        active_cid = team.get("active_cycle_id") or ""
+        if cycle_id and active_cid != cycle_id:
+            return
+        if not active_cid:
+            # Implicit 1-pass relay when operator clicks [Take Off] on Stage 1 while team is in AUTO
+            try:
+                stages_chk = json.loads(team.get("stage_order_json") or "[]")
+            except Exception:
+                stages_chk = []
+            if not stages_chk or stages_chk[0] != finished_bay_id:
+                return
+            active_cid = f"cyc-{int(time.time())}"
+            conn.execute(
+                "UPDATE teams SET active_cycle_id = ?, cycle_hops = 0, status = 'RUNNING', updated_at = ? WHERE team_id = ?",
+                (active_cid, now, team_id),
+            )
+            cycle_id = active_cid
+            team["cycle_hops"] = 0
+
+        if _GLOBAL_HOLD.is_set():
+            conn.execute(
+                "UPDATE teams SET status = 'HOLDING', updated_at = ? WHERE team_id = ?",
+                (now, team_id),
+            )
+            conn.commit()
+            return
+
+        try:
+            stages: list[str] = json.loads(team.get("stage_order_json") or "[]")
+        except Exception:
+            stages = []
+        if finished_bay_id not in stages:
+            return
+        cur_idx = stages.index(finished_bay_id)
+        hops = int(team.get("cycle_hops") or 0)
+        max_hops = int(team.get("max_followups") or 2)
+
+        # Allow bounded backward/sideways follow-up only when hops < max_followups; otherwise advance deterministically
+        if (
+            handoff_target
+            and handoff_target in stages
+            and handoff_target != finished_bay_id
+            and stages.index(handoff_target) <= cur_idx
+            and hops < max_hops
+        ):
+            next_bay_id = handoff_target
+            hops += 1
+            relay_reason = f"bounded follow-up ({hops}/{max_hops})"
+            conn.execute(
+                "UPDATE teams SET cycle_hops = ?, updated_at = ? WHERE team_id = ?",
+                (hops, now, team_id),
+            )
+        elif cur_idx + 1 < len(stages):
+            next_bay_id = stages[cur_idx + 1]
+            relay_reason = f"stage {cur_idx + 2}/{len(stages)}"
+        else:
+            # Final stage completed -> check bounded multi-pass AUTOPILOT vs single-pass AUTO!
+            cycle_completed = True
+            ap_runs = max(1, int(team.get("autopilot_runs") or 3))
+            ap_done = int(team.get("autopilot_done") or 0) + 1
+            ap_continue = (mode == "autopilot") and (ap_done < ap_runs) and (not _GLOBAL_HOLD.is_set())
+            ap_brief = (team.get("last_brief") or "").strip()
+            conn.execute(
+                "UPDATE comms SET status = 'resolved', updated_at = ? WHERE to_agent = ? AND status = 'open'",
+                (now, f"team:{team_id}"),
+            )
+            # Safety: automatically disengage AUTOPILOT -> AUTO once final pass completes,
+            # while keeping status=COMPLETED and locked_by intact until the principal clicks [Ack & Release]!
+            next_mode = "auto" if (mode == "autopilot" and not ap_continue) else mode
+            conn.execute(
+                """
+                UPDATE teams
+                   SET status = ?, mode = ?, active_cycle_id = '', pending_bay_id = '',
+                       autopilot_done = ?, updated_at = ?
+                 WHERE team_id = ?
+                """,
+                ("RUNNING" if ap_continue else "COMPLETED", next_mode, ap_done if mode == "autopilot" else 0, now, team_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                VALUES (?, 'managing-editor', 'reply', 'blue', ?, ?, 'open', ?, ?)
+                """,
+                (
+                    f"team:{team_id}",
+                    (
+                        f"✈️ Autopilot Pass {ap_done}/{ap_runs} complete ({' → '.join(stages)}) — launching Pass {ap_done + 1}/{ap_runs} for the next distinct article!"
+                        if ap_continue
+                        else (
+                            f"🏁 Autopilot finished all {ap_done}/{ap_runs} passes ({' → '.join(stages)}). Parked at LANDED — open Drafts & Docs to read your articles!"
+                            if mode == "autopilot"
+                            else f"Team '{team_label}' completed 1 full pass ({' → '.join(stages)}). Parked at LANDED — ready for your review or [Launch Team] again."
+                        )
+                    ),
+                    result_ref,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            if ap_continue:
+                ap_post_action = ("continue", ap_done, ap_runs, ap_brief)
+            elif mode == "autopilot":
+                ap_post_action = ("done", ap_done, ap_runs, ap_brief)
+
+        if not cycle_completed:
+            # Check Hold-at-Gate on next_bay_id
+            nrow = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (next_bay_id,)).fetchone()
+            if not nrow or nrow["is_tower"]:
+                return
+            if nrow["hold_gate"]:
+                gated_hold = True
+                conn.execute(
+                    "UPDATE teams SET status = 'HOLDING', pending_bay_id = ?, updated_at = ? WHERE team_id = ?",
+                    (next_bay_id, now, team_id),
+                )
+                conn.execute(
+                    "UPDATE bays SET status = 'HOLDING', ticker = ?, updated_at = ? WHERE bay_id = ?",
+                    (f"Held at Gate ({team_label}) — awaiting ATC clearance", now, next_bay_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                    VALUES (?, 'managing-editor', 'question', 'yellow', ?, ?, 'open', ?, ?)
+                    """,
+                    (
+                        f"team:{team_id}",
+                        f"Gate checkpoint reached before '{next_bay_id}' ({relay_reason}). Review upstream output and click [Clear Gate & Resume].",
+                        result_ref,
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+            else:
+                # Ensure deterministic handoff cue exists for next_bay_id if the model didn't target it
+                if handoff_target != next_bay_id:
+                    conn.execute(
+                        """
+                        INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                        VALUES (?, ?, 'handoff', 'yellow', ?, ?, 'open', ?, ?)
+                        """,
+                        (
+                            finished_bay_id,
+                            next_bay_id,
+                            f"[AUTO RELAY · {team_label} · {relay_reason}] Upstream '{finished_bay_id}' landed — proceed with your stage deliverable.",
+                            result_ref,
+                            now,
+                            now,
+                        ),
+                    )
+                conn.execute(
+                    "UPDATE teams SET status = 'RUNNING', pending_bay_id = '', updated_at = ? WHERE team_id = ?",
+                    (now, team_id),
+                )
+                conn.commit()
+
+    if gated_hold:
+        append_flight_log(next_bay_id, "GATE_HOLD", f"Paused at Hold-at-Gate checkpoint ({team_label}, {relay_reason})", level="WARN")
+        return
+
+    if ap_post_action:
+        act, ap_done, ap_runs, ap_brief = ap_post_action
+        if act == "continue":
+            post_chat_message(
+                team_id,
+                "Flight Control",
+                f"┄┄ ✈️ **Autopilot Pass {ap_done}/{ap_runs} complete!** Fresh draft saved (`{result_ref or 'drafts'}`). Launching **Pass {ap_done + 1}/{ap_runs}** for a brand-new, uncovered story… ┄┄",
+                sender_kind="system",
+                ref=result_ref,
+            )
+            next_brief = (
+                f"[AUTOPILOT PASS {ap_done + 1}/{ap_runs}] Pick a DIFFERENT, uncovered AI story/angle not yet in Already Published Articles! "
+                + (f"Editorial direction: {ap_brief}" if ap_brief else "Produce a fresh, crisp blog post with verified hyperlinks.")
+            )
+            threading.Timer(
+                2.5,
+                launch_team_cycle,
+                args=(team_id,),
+                kwargs={"brief": next_brief, "ollama_url": ollama_url, "keep_autopilot_count": True},
+            ).start()
+        elif act == "done":
+            post_chat_message(
+                team_id,
+                "Flight Control",
+                f"🏁 **Autopilot finished all {ap_done}/{ap_runs} articles!** Autopilot disengaged to `AUTO` for safety — click **✓ Ack & Release** on the green-haloed team card once you've reviewed **Drafts & Docs** to free the crew.",
+                sender_kind="system",
+                ref=result_ref,
+            )
+        return
+
+    if next_bay_id and not cycle_completed:
+        append_flight_log(finished_bay_id, "TEAM_RELAY", f"Auto-advancing {team_label} → {next_bay_id} ({relay_reason})")
+        launch_bay_flight(next_bay_id, team_id=team_id, cycle_id=cycle_id, ollama_url=ollama_url)
+
+
+def launch_bay_flight(
+    bay_id: str,
+    mission: str = "",
+    ticket_id: int | None = None,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    num_predict_override: int | None = None,
+    team_id: str = "",
+    cycle_id: str = "",
+    override_hold: bool = False,
+    confirm_tower: bool = False,
+) -> tuple[bool, str]:
+    if _is_tower_bay(bay_id) and not confirm_tower:
+        return False, f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
+    if _GLOBAL_HOLD.is_set() and not override_hold:
+        return False, "Master HOLD ALL is active — release HOLD ALL in the ATC bar to clear takeoffs."
+    with _FLIGHTS_LOCK:
+        existing = _ACTIVE_FLIGHTS.get(bay_id)
+        if existing and existing.is_alive():
+            return False, f"Bay '{bay_id}' is already IN_FLIGHT."
+        t = threading.Thread(
+            target=_execute_bay_flight,
+            args=(bay_id, mission, ticket_id, ollama_url, num_predict_override, team_id, cycle_id),
+            daemon=True,
+            name=f"pilot-{bay_id}",
+        )
+        _ACTIVE_FLIGHTS[bay_id] = t
+        t.start()
+    return True, f"Bay '{bay_id}' cleared for takeoff!"
+
+
+def launch_team_cycle(
+    team_id: str,
+    brief: str = "",
+    num_predict_override: int | None = None,
+    ollama_url: str = DEFAULT_OLLAMA_URL,
+    keep_autopilot_count: bool = False,
+    principal: str = "Managing Editor",
+) -> tuple[bool, str]:
+    if _GLOBAL_HOLD.is_set():
+        return False, "Master HOLD ALL is active — release HOLD ALL before launching a team."
+    now = utc_now()
+    cycle_id = f"cyc-{int(time.time())}"
+    eff_principal = (principal or "Managing Editor").strip()[:60]
+    with _DB_LOCK, get_db() as conn:
+        trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+        if not trow:
+            return False, f"Team '{team_id}' not found."
+        team = dict(trow)
+        # Multiplayer Principal Task-Lock: prevent another principal from hijacking a running or awaiting-ack team!
+        cur_lock = (team.get("locked_by") or "").strip()
+        if (
+            not keep_autopilot_count
+            and cur_lock
+            and cur_lock.lower() != eff_principal.lower()
+            and team.get("status") in ("RUNNING", "HOLDING", "COMPLETED")
+        ):
+            return False, f"Team '{team['label']}' is task-locked by '{cur_lock}' ({team['status']}) — wait until they Ack & Release it."
+        try:
+            stages = json.loads(team.get("stage_order_json") or "[]")
+        except Exception:
+            stages = []
+        if not stages:
+            return False, f"Team '{team_id}' has no assigned stages."
+        first_bay = stages[0]
+        if keep_autopilot_count:
+            conn.execute(
+                """
+                UPDATE teams
+                   SET active_cycle_id = ?, cycle_hops = 0, pending_bay_id = '',
+                       status = 'RUNNING', updated_at = ?
+                 WHERE team_id = ?
+                """,
+                (cycle_id, now, team_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE teams
+                   SET active_cycle_id = ?, cycle_hops = 0, pending_bay_id = '',
+                       autopilot_done = 0, status = 'RUNNING', locked_by = ?, last_brief = ?, updated_at = ?
+                 WHERE team_id = ?
+                """,
+                (cycle_id, eff_principal, brief[:400], now, team_id),
+            )
+        if brief:
+            conn.execute(
+                """
+                INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                VALUES ('managing-editor', ?, 'order', 'green', ?, ?, 'open', ?, ?)
+                """,
+                (first_bay, f"[TEAM BRIEF · {team['label']}] {brief}", f"team:{team_id}", now, now),
+            )
+        conn.commit()
+    ok, msg = launch_bay_flight(
+        first_bay,
+        mission=brief,
+        ollama_url=ollama_url,
+        num_predict_override=num_predict_override,
+        team_id=team_id,
+        cycle_id=cycle_id,
+    )
+    if not ok:
+        with _DB_LOCK, get_db() as conn:
+            conn.execute("UPDATE teams SET status = 'IDLE', active_cycle_id = '', updated_at = ? WHERE team_id = ?", (utc_now(), team_id))
+            conn.commit()
+        return False, msg
+    return True, f"Team '{team['label']}' launched ({team['mode'].upper()} · Stage 1: {first_bay})!"
+
+
+def resume_team_gate(team_id: str, ollama_url: str = DEFAULT_OLLAMA_URL) -> tuple[bool, str]:
+    if _GLOBAL_HOLD.is_set():
+        return False, "Master HOLD ALL is active — release HOLD ALL first."
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+        if not trow:
+            return False, f"Team '{team_id}' not found."
+        team = dict(trow)
+        pending = (team.get("pending_bay_id") or "").strip()
+        cid = (team.get("active_cycle_id") or "").strip() or f"cyc-{int(time.time())}"
+        if not pending:
+            return False, f"Team '{team['label']}' is not waiting at a gate."
+        conn.execute(
+            "UPDATE teams SET status = 'RUNNING', pending_bay_id = '', active_cycle_id = ?, updated_at = ? WHERE team_id = ?",
+            (cid, now, team_id),
+        )
+        conn.commit()
+    append_flight_log(pending, "GATE_CLEARED", f"ATC cleared Hold-at-Gate for {team['label']}")
+    return launch_bay_flight(pending, team_id=team_id, cycle_id=cid, ollama_url=ollama_url)
+
+
+def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
+    """Gentle background dispatcher: lets idle non-tower bays with auto_claim=1 self-claim open Job Tickets."""
+    while True:
+        time.sleep(4.0)
+        if _GLOBAL_HOLD.is_set():
+            continue
+        try:
+            claimed_pairs: list[tuple[str, int]] = []
+            with _DB_LOCK, get_db() as conn:
+                open_tickets = [
+                    dict(r)
+                    for r in conn.execute("SELECT * FROM tickets WHERE status = 'open' ORDER BY id ASC").fetchall()
+                ]
+                if not open_tickets:
+                    continue
+                open_tickets.sort(key=lambda t: (CONDITION_RANK.get(t["condition"], 9), t["id"]))
+                locked_teams = {
+                    r["team_id"]
+                    for r in conn.execute(
+                        "SELECT team_id FROM teams WHERE locked_by != '' AND status IN ('RUNNING', 'HOLDING', 'COMPLETED')"
+                    ).fetchall()
+                }
+                idle_bays = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM bays WHERE is_tower = 0 AND auto_claim = 1 AND status IN ('READY', 'LANDED') ORDER BY slot ASC"
+                    ).fetchall()
+                    if (r["team_id"] or "") not in locked_teams
+                ]
+                for t in open_tickets:
+                    req_cap = (t["capability"] or "any").strip().lower()
+                    for b in idle_bays:
+                        if b["bay_id"] in _ACTIVE_FLIGHTS:
+                            continue
+                        if str(b.get("model", "")).startswith("external/"):
+                            continue
+                        caps = {c.strip().lower() for c in (b.get("capabilities") or "").split(",") if c.strip()}
+                        if req_cap in ("any", "general") or req_cap in caps or req_cap == (b.get("role") or "").lower():
+                            cur = conn.execute(
+                                "UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+                                (b["bay_id"], utc_now(), t["id"]),
+                            )
+                            if cur.rowcount == 1:
+                                claimed_pairs.append((b["bay_id"], t["id"]))
+                                idle_bays.remove(b)
+                            break
+                conn.commit()
+            for bid, tid in claimed_pairs:
+                append_flight_log(bid, "AUTO_CLAIM", f"Self-claimed Job Ticket #{tid}")
+                launch_bay_flight(bid, ticket_id=tid, ollama_url=ollama_url)
+        except Exception:
+            pass
+
+
+def _check_and_record_new_wire_urls(team_id: str) -> int:
+    """Change-detection gate for scheduled AUTOPILOT sweeps: returns count of unseen wire URLs."""
+    items = fetch_live_ai_headlines("AI LLM agent", limit=16, team_id=team_id)
+    urls = [h["url"] for h in items if h.get("url")]
+    if not urls:
+        return 0
+    now = utc_now()
+    new_count = 0
+    with _DB_LOCK, get_db() as conn:
+        for u in urls:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO seen_urls (team_id, url, first_seen_at) VALUES (?, ?, ?)",
+                (team_id, u, now),
+            )
+            if cur.rowcount == 1:
+                new_count += 1
+        conn.commit()
+    return new_count
+
+
+def _scheduler_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
+    """Built-in pure-stdlib Flight Scheduler (interval / daily / one-shot) with change-detection stand-down gate."""
+    while True:
+        time.sleep(20.0)
+        if _GLOBAL_HOLD.is_set():
+            continue
+        try:
+            now_utc = datetime.now(timezone.utc)
+            now_local = datetime.now()
+            now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+            today_local = now_local.strftime("%Y-%m-%d")
+            hhmm_local = now_local.strftime("%H:%M")
+
+            due_jobs: list[dict[str, Any]] = []
+            with _DB_LOCK, get_db() as conn:
+                scheds = [dict(r) for r in conn.execute("SELECT * FROM schedules WHERE enabled = 1 ORDER BY id ASC").fetchall()]
+            for s in scheds:
+                st = (s.get("schedule_type") or "interval").lower()
+                last_run = s.get("last_run_at") or ""
+                is_due = False
+                if st == "interval":
+                    mins = max(5, int(s.get("interval_min") or 120))
+                    if not last_run:
+                        is_due = False  # Don't fire immediately on creation; wait 1 interval or manual trigger
+                        with _DB_LOCK, get_db() as conn:
+                            conn.execute("UPDATE schedules SET last_run_at = ?, last_status = 'ARMED' WHERE id = ?", (now_iso, s["id"]))
+                            conn.commit()
+                    else:
+                        try:
+                            prev_dt = datetime.strptime(last_run[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+                            if (now_utc - prev_dt).total_seconds() >= mins * 60:
+                                is_due = True
+                        except Exception:
+                            pass
+                elif st == "daily":
+                    target_hhmm = (s.get("daily_hhmm") or "06:00").strip()
+                    already_today = last_run.startswith(today_local)
+                    if hhmm_local == target_hhmm and not already_today:
+                        is_due = True
+                elif st == "once":
+                    target_at = (s.get("once_at") or "").strip().replace("T", " ")[:16]
+                    now_local_min = now_local.strftime("%Y-%m-%d %H:%M")
+                    if target_at and now_local_min >= target_at and not last_run:
+                        is_due = True
+                if is_due:
+                    due_jobs.append(s)
+
+            for job in due_jobs:
+                tid = job["team_id"]
+                disable_after = (job.get("schedule_type") == "once")
+                if job.get("skip_if_unchanged"):
+                    new_n = _check_and_record_new_wire_urls(tid)
+                    if new_n == 0:
+                        with _DB_LOCK, get_db() as conn:
+                            conn.execute(
+                                "UPDATE schedules SET last_run_at = ?, last_status = ?, enabled = ? WHERE id = ?",
+                                (today_local + "T" + hhmm_local if job["schedule_type"] == "daily" else now_iso, "STOOD_DOWN (nothing new)", 0 if disable_after else 1, job["id"]),
+                            )
+                            conn.commit()
+                        post_chat_message(
+                            tid,
+                            "Flight Scheduler",
+                            f"🕒 Scheduled sweep **{job['label']}**: 0 new stories on the wire — standing down to save GPU!",
+                            sender_kind="system",
+                        )
+                        continue
+                ok, msg = launch_team_cycle(tid, brief=job.get("brief") or "", ollama_url=ollama_url)
+                with _DB_LOCK, get_db() as conn:
+                    conn.execute(
+                        "UPDATE schedules SET last_run_at = ?, last_status = ?, enabled = ? WHERE id = ?",
+                        (today_local + "T" + hhmm_local if job["schedule_type"] == "daily" else now_iso, f"{'LAUNCHED' if ok else 'SKIPPED'}: {msg[:80]}", 0 if disable_after else 1, job["id"]),
+                    )
+                    conn.commit()
+                post_chat_message(tid, "Flight Scheduler", f"🕒 Fired schedule **{job['label']}** → {msg}", sender_kind="system")
+        except Exception:
+            pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LIVE TRANSCRIPT TAILER + MARKDOWN DRAFT READER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def tail_transcript(conv_id: str, limit: int = 25) -> dict[str, Any]:
+    if not conv_id:
+        return {"conv_id": "", "exists": False, "events": []}
+    target_dir = None
+    if BRAIN_DIR.exists():
+        exact = BRAIN_DIR / conv_id
+        if exact.is_dir():
+            target_dir = exact
+        else:
+            for child in BRAIN_DIR.iterdir():
+                if child.is_dir() and child.name.startswith(conv_id):
+                    target_dir = child
+                    break
+    if not target_dir:
+        return {"conv_id": conv_id, "exists": False, "events": []}
+    tp = target_dir / ".system_generated" / "logs" / "transcript.jsonl"
+    if not tp.exists():
+        return {"conv_id": target_dir.name, "exists": False, "events": []}
+
+    rows = []
+    for line in tp.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+
+    tail = rows[-limit:]
+    events = []
+    for r in tail:
+        events.append(
+            {
+                "step_index": r.get("step_index"),
+                "type": r.get("type", ""),
+                "created_at": r.get("created_at", ""),
+                "model": r.get("model", ""),
+                "tool_calls": [tc.get("name", "") for tc in (r.get("tool_calls") or []) if isinstance(tc, dict)],
+                "thinking": (r.get("thinking") or "").strip()[:320],
+                "content": (r.get("content") or "").strip()[:600],
+                "error": (r.get("error") or "").strip()[:300],
+            }
+        )
+    return {
+        "conv_id": target_dir.name,
+        "exists": True,
+        "total_steps": len(rows),
+        "events": list(reversed(events)),
+    }
+
+
+def _parse_draft_meta(path: Path, text: str | None = None) -> dict[str, Any]:
+    raw = text if text is not None else path.read_text(encoding="utf-8", errors="replace")[:1500]
+    author = ""
+    bay_id = ""
+    generated_at = ""
+    m_gen = re.search(r"<!--\s*Generated by\s+([^\s]+)\s+via\s+Proto-Memport\s*\(([^)]+)\)\s*-->", raw)
+    if m_gen:
+        author = m_gen.group(1).strip()
+        generated_at = m_gen.group(2).strip()
+        bay_id = author.split("/", 1)[1] if "/" in author else author
+    title = path.stem
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            title = s[2:].strip()
+            break
+    st = path.stat()
+    local_dt = datetime.fromtimestamp(st.st_mtime)
+    return {
+        "title": title,
+        "author": author,
+        "bay_id": bay_id,
+        "generated_at": generated_at or datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "date_day": local_dt.strftime("%Y-%m-%d"),
+        "local_time": local_dt.strftime("%Y-%m-%d %I:%M %p"),
+        "is_post": path.parent == DRAFTS_DIR,
+    }
+
+
+def list_draft_files() -> list[dict[str, Any]]:
+    DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    bay_to_team: dict[str, str] = {}
+    try:
+        with _DB_LOCK, get_db() as conn:
+            for r in conn.execute("SELECT bay_id, team_id FROM bays").fetchall():
+                bay_to_team[r["bay_id"]] = r["team_id"] or ""
+    except Exception:
+        pass
+    files: list[Path] = []
+    files.extend(sorted(DRAFTS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True))
+    roadmap = HERE / "MEMPORT-ROADMAP.md"
+    if roadmap.exists():
+        files.append(roadmap)
+    for pat in ("BRIEF-*.md", "newsroom-*.md", "SESSION-REPORT-*.md", "multiagent-dispatch-*.md"):
+        for p in sorted(TESTBED_DIR.glob(pat), key=lambda x: x.stat().st_mtime, reverse=True):
+            if p not in files:
+                files.append(p)
+    out = []
+    for p in files[:30]:
+        st = p.stat()
+        rel = str(p.relative_to(TESTBED_DIR)).replace("\\", "/")
+        meta = _parse_draft_meta(p)
+        bid = meta["bay_id"]
+        tid = bay_to_team.get(bid, "")
+        if not tid and meta["is_post"]:
+            if p.name.startswith("newsroom-"):
+                tid = "ai-newsroom"
+            elif p.name.startswith("polymath-"):
+                tid = "polymath-lab"
+        out.append(
+            {
+                "name": p.name,
+                "rel_path": rel,
+                "title": meta["title"],
+                "author": meta["author"],
+                "bay_id": bid,
+                "team_id": tid,
+                "generated_at": meta["generated_at"],
+                "date_day": meta["date_day"],
+                "local_time": meta["local_time"],
+                "is_post": meta["is_post"],
+                "size_kb": round(st.st_size / 1024.0, 1),
+                "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "has_email_html": p.with_suffix(".email.html").exists(),
+            }
+        )
+    return out
+
+
+def read_draft_file(rel_path: str) -> dict[str, Any] | None:
+    clean = rel_path.replace("\\", "/").lstrip("/")
+    if ".." in clean:
+        return None
+    stripped = clean[len("memport-proto/"):] if clean.startswith("memport-proto/") else clean
+    full: Path | None = None
+    for base, cand in ((TESTBED_DIR, clean), (HERE, stripped), (HERE, clean)):
+        p = (base / cand).resolve()
+        try:
+            p.relative_to(base.resolve())
+        except ValueError:
+            continue
+        if p.exists() and p.is_file():
+            full = p
+            break
+    if not full:
+        return None
+    text = full.read_text(encoding="utf-8", errors="replace")
+    meta = _parse_draft_meta(full, text)
+    return {
+        "name": full.name,
+        "rel_path": clean,
+        "title": meta["title"],
+        "author": meta["author"],
+        "generated_at": meta["generated_at"],
+        "date_day": meta["date_day"],
+        "local_time": meta["local_time"],
+        "is_post": meta["is_post"],
+        "has_email_html": full.with_suffix(".email.html").exists(),
+        "markdown": text,
+        "html": render_simple_markdown(text),
+    }
+
+
+def build_rss_feed_xml(team_id: str = "ai-newsroom", base_url: str = "http://127.0.0.1:8350") -> str:
+    """Broadcast completed Newsroom drafts as a valid RSS 2.0 XML feed."""
+    DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    masthead = ""
+    try:
+        with _DB_LOCK, get_db() as conn:
+            trow = conn.execute("SELECT masthead, label FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+            if trow:
+                masthead = (trow["masthead"] or "").strip() or f"Memport Broadcast · {trow['label']}"
+    except Exception:
+        pass
+    posts = sorted(DRAFTS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:20]
+    rss = ET.Element("rss", version="2.0")
+    ch = ET.SubElement(rss, "channel")
+    ET.SubElement(ch, "title").text = masthead or f"Memport Broadcast · {team_id}"
+    ET.SubElement(ch, "link").text = base_url
+    ET.SubElement(ch, "description").text = "Live AI Newsroom articles generated by Memport local pilots over Membot persistent cartridges."
+    ET.SubElement(ch, "lastBuildDate").text = format_datetime(datetime.now(timezone.utc))
+    for p in posts:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        meta = _parse_draft_meta(p, text)
+        rel = str(p.relative_to(TESTBED_DIR)).replace("\\", "/")
+        item = ET.SubElement(ch, "item")
+        ET.SubElement(item, "title").text = meta["title"]
+        ET.SubElement(item, "link").text = f"{base_url}/api/drafts?path={urllib.parse.quote(rel)}"
+        ET.SubElement(item, "guid").text = f"memport:{rel}"
+        if meta["author"]:
+            ET.SubElement(item, "author").text = meta["author"]
+        pub_dt = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)
+        ET.SubElement(item, "pubDate").text = format_datetime(pub_dt)
+        ET.SubElement(item, "description").text = render_simple_markdown(text)
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(rss, encoding="unicode")
+
+
+def render_simple_markdown(md: str) -> str:
+    try:
+        import markdown as md_lib  # type: ignore
+
+        return md_lib.markdown(md, extensions=["tables", "fenced_code", "sane_lists"])
+    except ImportError:
+        return f"<pre style='white-space:pre-wrap;font-family:inherit'>{html.escape(md)}</pre>"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# STATE SNAPSHOT & HTTP HANDLER
+# ─────────────────────────────────────────────────────────────────────────────
+
+def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
+    pool, membot_err = BRIDGE.get_membox_pool(force=force_membot)
+    disk_carts = list_disk_carts()
+    models = list_ollama_models()
+
+    with _DB_LOCK, get_db() as conn:
+        bay_rows = [dict(r) for r in conn.execute("SELECT * FROM bays ORDER BY is_tower DESC, slot ASC, bay_id ASC").fetchall()]
+        team_rows = [dict(r) for r in conn.execute("SELECT * FROM teams ORDER BY team_id ASC").fetchall()]
+        feed_rows = [dict(r) for r in conn.execute("SELECT * FROM team_feeds ORDER BY id ASC").fetchall()]
+        resource_rows = [dict(r) for r in conn.execute("SELECT * FROM resources ORDER BY id ASC").fetchall()]
+        hangar_rows = [dict(r) for r in conn.execute("SELECT * FROM hangar ORDER BY pilot_id ASC").fetchall()]
+        schedule_rows = [dict(r) for r in conn.execute("SELECT * FROM schedules ORDER BY id DESC").fetchall()]
+        comm_rows = [dict(r) for r in conn.execute("SELECT * FROM comms ORDER BY id DESC LIMIT 80").fetchall()]
+        ticket_rows = [dict(r) for r in conn.execute("SELECT * FROM tickets ORDER BY id DESC LIMIT 50").fetchall()]
+        hot_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM hot_stack ORDER BY hits DESC, last_hit_at DESC LIMIT 60").fetchall()
+        ]
+        log_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM flight_log ORDER BY id DESC LIMIT 120").fetchall()
+        ]
+
+    hot_by_bay: dict[str, list[dict[str, Any]]] = {}
+    for h in hot_rows:
+        hot_by_bay.setdefault(h["bay_id"], []).append(h)
+
+    logs_by_bay: dict[str, list[dict[str, Any]]] = {}
+    for lg in log_rows:
+        lst = logs_by_bay.setdefault(lg["bay_id"], [])
+        if len(lst) < 8:
+            lst.append(lg)
+
+    open_counts: dict[str, int] = {}
+    for c in comm_rows:
+        if c["status"] == "open":
+            open_counts[c["to_agent"]] = open_counts.get(c["to_agent"], 0) + 1
+
+    known_carts: set[str] = set()
+    tower_bays: list[dict[str, Any]] = []
+    worker_bays: list[dict[str, Any]] = []
+    missing_carts: list[dict[str, Any]] = []
+
+    for b in bay_rows:
+        cid = b["cart_id"]
+        known_carts.add(cid)
+        m_info = pool.get(cid)
+        d_info = disk_carts.get(cid)
+        n_patterns = (
+            m_info["n_patterns"]
+            if m_info
+            else (d_info["manifest_count"] if d_info and d_info.get("manifest_count") is not None else 0)
+        )
+        try:
+            hot_topics = json.loads(b.get("hot_json") or "[]")
+        except Exception:
+            hot_topics = []
+        is_tower = bool(b.get("is_tower", 0))
+        is_flying = b["bay_id"] in _ACTIVE_FLIGHTS and _ACTIVE_FLIGHTS[b["bay_id"]].is_alive()
+        cues_n = open_counts.get(b["bay_id"], 0) + open_counts.get(b["agent_id"], 0)
+        cart_exists = bool(d_info or m_info)
+        fp, np_tok = resolve_fuel_tokens(b.get("fuel_preset"), b.get("num_predict"))
+        item = {
+            "bay_id": b["bay_id"],
+            "slot": b["slot"],
+            "label": b["label"],
+            "role": b["role"],
+            "capabilities": b.get("capabilities", "general"),
+            "cart_id": cid,
+            "agent_id": b["agent_id"],
+            "model": b.get("model", DEFAULT_MODEL),
+            "conv_id": b["conv_id"],
+            "team_id": b.get("team_id", ""),
+            "is_tower": is_tower,
+            "hold_gate": bool(b.get("hold_gate", 0)),
+            "fuel_preset": fp,
+            "num_predict": np_tok,
+            "aircraft": classify_aircraft(b.get("model", DEFAULT_MODEL)),
+            "tools": get_bay_tools(b),
+            "status": b["status"],
+            "ticker": b["ticker"],
+            "last_thought": b.get("last_thought", ""),
+            "auto_claim": bool(b.get("auto_claim", 0)),
+            "runs_count": int(b.get("runs_count", 0)),
+            "last_run_sec": float(b.get("last_run_sec", 0.0)),
+            "is_local_pilot": (not is_tower) and (not str(b.get("model", "")).startswith("external/")),
+            "is_flying": is_flying,
+            "progress": _FLIGHT_PROGRESS.get(b["bay_id"]) if is_flying else None,
+            "updated_at": b["updated_at"],
+            "cart_exists": cart_exists,
+            "cart_mounted": bool(m_info),
+            "n_patterns": n_patterns,
+            "lock_holder": m_info["lock_holder"] if m_info else "(unmounted)",
+            "size_kb": d_info["size_kb"] if d_info else 0.0,
+            "open_cues": cues_n,
+            "queued_cues": cues_n if is_flying else 0,
+            "hot_topics": hot_topics,
+            "hot_stack": hot_by_bay.get(b["bay_id"], [])[:6],
+            "recent_logs": logs_by_bay.get(b["bay_id"], []),
+        }
+        if is_tower:
+            tower_bays.append(item)
+        else:
+            worker_bays.append(item)
+            if not cart_exists and cid:
+                missing_carts.append({"bay_id": b["bay_id"], "label": b["label"], "cart_id": cid, "role": b["role"]})
+
+    next_slot = max((b["slot"] for b in worker_bays), default=0) + 1
+    for cid, d_info in sorted(disk_carts.items()):
+        if cid in known_carts or len(worker_bays) >= 10:
+            continue
+        m_info = pool.get(cid)
+        n_patterns = (
+            m_info["n_patterns"]
+            if m_info
+            else (d_info["manifest_count"] if d_info and d_info.get("manifest_count") is not None else 0)
+        )
+        worker_bays.append(
+            {
+                "bay_id": cid,
+                "slot": next_slot,
+                "label": cid,
+                "role": (m_info["role"] if m_info and m_info.get("role") else "specialist_cart"),
+                "capabilities": "general",
+                "cart_id": cid,
+                "agent_id": cid,
+                "model": "external/antigravity",
+                "conv_id": "",
+                "team_id": "",
+                "is_tower": False,
+                "hold_gate": False,
+                "fuel_preset": "standard",
+                "num_predict": 1536,
+                "tools": DEFAULT_TOOLS_BY_ROLE["generalist"],
+                "status": "LANDED",
+                "ticker": f"Auto-discovered cart ({n_patterns} patterns, {d_info['size_kb']} KB)",
+                "last_thought": "",
+                "auto_claim": False,
+                "runs_count": 0,
+                "last_run_sec": 0.0,
+                "is_local_pilot": False,
+                "is_flying": False,
+                "updated_at": d_info["mtime"],
+                "cart_exists": True,
+                "cart_mounted": bool(m_info),
+                "n_patterns": n_patterns,
+                "lock_holder": m_info["lock_holder"] if m_info else "(unmounted)",
+                "size_kb": d_info["size_kb"],
+                "open_cues": open_counts.get(cid, 0),
+                "queued_cues": 0,
+                "hot_topics": [],
+                "hot_stack": hot_by_bay.get(cid, [])[:6],
+                "recent_logs": logs_by_bay.get(cid, []),
+            }
+        )
+        next_slot += 1
+
+    feeds_by_team: dict[str, list[dict[str, Any]]] = {}
+    for fr in feed_rows:
+        feeds_by_team.setdefault(fr["team_id"], []).append(fr)
+
+    teams: list[dict[str, Any]] = []
+    for t in team_rows:
+        try:
+            stage_order = json.loads(t.get("stage_order_json") or "[]")
+        except Exception:
+            stage_order = []
+        t_feeds = feeds_by_team.get(t["team_id"], [])
+        scid = (t.get("shared_cart_id") or "").strip()
+        sm_info = pool.get(scid) if scid else None
+        sd_info = disk_carts.get(scid) if scid else None
+        s_pat = (
+            sm_info["n_patterns"]
+            if sm_info
+            else (sd_info["manifest_count"] if sd_info and sd_info.get("manifest_count") is not None else 0)
+        )
+        teams.append(
+            {
+                "team_id": t["team_id"],
+                "label": t["label"],
+                "description": t["description"],
+                "mode": t["mode"],
+                "stage_order": stage_order,
+                "max_followups": int(t.get("max_followups", 2)),
+                "active_cycle_id": t.get("active_cycle_id", ""),
+                "cycle_hops": int(t.get("cycle_hops", 0)),
+                "autopilot_runs": int(t.get("autopilot_runs") or 3),
+                "autopilot_done": int(t.get("autopilot_done") or 0),
+                "locked_by": (t.get("locked_by") or "").strip(),
+                "pending_bay_id": t.get("pending_bay_id", ""),
+                "status": t.get("status", "IDLE"),
+                "last_brief": t.get("last_brief", ""),
+                "masthead": (t.get("masthead") or "").strip(),
+                "shared_cart_id": scid,
+                "shared_cart_exists": bool(sd_info or sm_info) if scid else False,
+                "shared_cart_patterns": s_pat,
+                "open_broadcasts": open_counts.get(f"team:{t['team_id']}", 0),
+                "feeds": t_feeds,
+                "enabled_feeds_count": sum(1 for f in t_feeds if f.get("enabled")),
+                "updated_at": t["updated_at"],
+            }
+        )
+
+    all_models = list(models)
+    if cf_configured():
+        for cm in CF_MODELS:
+            if cm not in all_models:
+                all_models.append(cm)
+
+    return {
+        "server_time": utc_now(),
+        "version": "0.6.2",
+        "membot_url": BRIDGE.url,
+        "membot_ok": not bool(membot_err),
+        "membot_error": membot_err,
+        "membraine_url": MEMBRAINE.sse_url,
+        "membraine_ok": MEMBRAINE.check_health(force=force_membot),
+        "gpu_busy": _OLLAMA_LOCK.locked(),
+        "global_hold": _GLOBAL_HOLD.is_set(),
+        "fuel_presets": FUEL_PRESETS,
+        "all_pilot_tools": list(ALL_PILOT_TOOLS),
+        "ollama_models": all_models,
+        "cf_models": CF_MODELS,
+        "cf_neurons": get_daily_neuron_usage(),
+        "tower_bays": tower_bays,
+        "teams": teams,
+        "bays": worker_bays[:10],
+        "hangar": hangar_rows,
+        "blueprints": MISSION_BLUEPRINTS,
+        "schedules": schedule_rows,
+        "missing_carts": missing_carts,
+        "resources": resource_rows,
+        "comms": comm_rows,
+        "tickets": ticket_rows,
+        "drafts": list_draft_files(),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NATIVE STREAMABLE-HTTP MCP SERVER (POST /mcp ON :8350 FOR ANTIGRAVITY / CLAUDE)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_MCP_TOOLS: list[dict[str, Any]] = [
+    {"name": "memport_state", "description": "Get live Memport ATC state summary (teams, bays, GPU, Membot/Membraine health, open cues/tickets, newest drafts).", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "memport_launch_team", "description": "Launch a named Memport team cycle (e.g., ai-newsroom) with an optional mission brief.", "inputSchema": {"type": "object", "properties": {"team_id": {"type": "string", "default": "ai-newsroom"}, "brief": {"type": "string", "default": ""}}, "required": ["team_id"]}},
+    {"name": "memport_takeoff", "description": "Launch a specific worker bay pilot (e.g., ai-researcher, ai-analyst, ai-journalist).", "inputSchema": {"type": "object", "properties": {"bay_id": {"type": "string"}, "mission": {"type": "string", "default": ""}, "fuel_preset": {"type": "string", "default": ""}}, "required": ["bay_id"]}},
+    {"name": "memport_send_cue", "description": "Send a steering cue, Managing Editor order, [Encourage], [Elaborate], or team broadcast (to_agent='team:ai-newsroom').", "inputSchema": {"type": "object", "properties": {"to_agent": {"type": "string"}, "text": {"type": "string"}, "kind": {"type": "string", "default": "order"}, "condition": {"type": "string", "default": "green"}, "auto_takeoff": {"type": "boolean", "default": False}}, "required": ["to_agent", "text"]}},
+    {"name": "memport_chat_post", "description": "Post a message into a Discord-style Memport chat channel (e.g., ai-newsroom, tower-lounge). Supports @bay_id mentions!", "inputSchema": {"type": "object", "properties": {"channel": {"type": "string", "default": "ai-newsroom"}, "sender": {"type": "string", "default": "Controller's Chair"}, "text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "memport_post_ticket", "description": "Post an open Job Ticket to the Memport Job Board for worker bays or external agents.", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string", "default": ""}, "capability": {"type": "string", "default": "any"}, "condition": {"type": "string", "default": "green"}}, "required": ["title"]}},
+    {"name": "memport_claim_ticket", "description": "Atomically claim an open Job Ticket on behalf of a worker bay or external agent.", "inputSchema": {"type": "object", "properties": {"ticket_id": {"type": "integer"}, "bay_id": {"type": "string"}, "auto_launch": {"type": "boolean", "default": False}}, "required": ["ticket_id", "bay_id"]}},
+    {"name": "memport_wrap_up", "description": "Send the TV-Producer Wrap-Up signal to a running team (caps follow-up hops and advances to closing wrap-up).", "inputSchema": {"type": "object", "properties": {"team_id": {"type": "string", "default": "ai-newsroom"}}, "required": ["team_id"]}},
+    {"name": "memport_hold_all", "description": "Engage or release Master HOLD ALL on the ATC deck.", "inputSchema": {"type": "object", "properties": {"hold": {"type": "boolean"}}, "required": ["hold"]}},
+    {"name": "memport_read_draft", "description": "Read the newest (or a specific rel_path) Editorial Draft Markdown from Memport.", "inputSchema": {"type": "object", "properties": {"rel_path": {"type": "string", "default": ""}}}},
+]
+
+
+def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
+    method = rpc.get("method", "")
+    rid = rpc.get("id")
+    params = rpc.get("params") or {}
+    if method == "notifications/initialized":
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "memport-atc", "version": "0.5.0"},
+            },
+        }
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": rid, "result": {"tools": _MCP_TOOLS}}
+    if method == "tools/call":
+        tname = str(params.get("name", ""))
+        args = params.get("arguments") or {}
+        now = utc_now()
+        try:
+            if tname == "memport_state":
+                s = build_state_snapshot(force_membot=False)
+                out = {
+                    "version": s["version"],
+                    "membot_ok": s["membot_ok"],
+                    "membraine_ok": s["membraine_ok"],
+                    "gpu_busy": s["gpu_busy"],
+                    "global_hold": s["global_hold"],
+                    "teams": [{"team_id": t["team_id"], "status": t["status"], "mode": t["mode"], "hops": f"{t['cycle_hops']}/{t['max_followups']}"} for t in s["teams"]],
+                    "bays": [{"bay_id": b["bay_id"], "status": b["status"], "model": b["model"], "cart": b["cart_id"], "patterns": b["n_patterns"], "open_cues": b["open_cues"]} for b in s["bays"]],
+                    "open_tickets": [t["id"] for t in s["tickets"] if t["status"] == "open"],
+                    "newest_draft": s["drafts"][0]["rel_path"] if s["drafts"] else "",
+                }
+            elif tname == "memport_launch_team":
+                ok, msg = launch_team_cycle(str(args.get("team_id", "ai-newsroom")), brief=str(args.get("brief", "")))
+                out = {"ok": ok, "message": msg}
+            elif tname == "memport_takeoff":
+                fp = args.get("fuel_preset") or None
+                np_ov = resolve_fuel_tokens(fp, None)[1] if fp else None
+                ok, msg = launch_bay_flight(str(args["bay_id"]), mission=str(args.get("mission", "")), num_predict_override=np_ov)
+                out = {"ok": ok, "message": msg}
+            elif tname == "memport_send_cue":
+                to_a = str(args["to_agent"]).strip()
+                txt = str(args["text"]).strip()
+                kind = str(args.get("kind", "order")).strip().lower()
+                cond = str(args.get("condition", "green")).strip().lower()
+                with _DB_LOCK, get_db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at) VALUES ('controller-mcp', ?, ?, ?, ?, '', 'open', ?, ?)",
+                        (to_a, kind, cond if cond in VALID_CONDITIONS else "green", txt, now, now),
+                    )
+                    cid = cur.lastrowid
+                    conn.commit()
+                launched, lmsg = False, ""
+                if args.get("auto_takeoff"):
+                    if to_a.startswith("team:"):
+                        launched, lmsg = launch_team_cycle(to_a[5:])
+                    else:
+                        launched, lmsg = launch_bay_flight(to_a)
+                out = {"ok": True, "id": cid, "launched": launched, "message": lmsg}
+            elif tname == "memport_chat_post":
+                chan = str(args.get("channel", "ai-newsroom")).strip()
+                mid = post_chat_message(chan, str(args.get("sender", "Controller's Chair")), str(args["text"]), sender_kind="tower")
+                out = {"ok": True, "id": mid, "channel": chan}
+            elif tname == "memport_post_ticket":
+                with _DB_LOCK, get_db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO tickets (created_by, capability, condition, title, body, ref, status, created_at, updated_at) VALUES ('controller-mcp', ?, ?, ?, ?, '', 'open', ?, ?)",
+                        (str(args.get("capability", "any")), str(args.get("condition", "green")), str(args["title"]), str(args.get("body") or args["title"]), now, now),
+                    )
+                    tid = cur.lastrowid
+                    conn.commit()
+                out = {"ok": True, "ticket_id": tid}
+            elif tname == "memport_claim_ticket":
+                tid = int(args["ticket_id"])
+                bid = str(args["bay_id"]).strip()
+                with _DB_LOCK, get_db() as conn:
+                    cur = conn.execute("UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'open'", (bid, now, tid))
+                    conn.commit()
+                    claimed = cur.rowcount == 1
+                out = {"ok": claimed, "ticket_id": tid, "claimed_by": bid}
+            elif tname == "memport_wrap_up":
+                tid = str(args.get("team_id", "ai-newsroom"))
+                with _DB_LOCK, get_db() as conn:
+                    conn.execute("UPDATE teams SET cycle_hops = max_followups, updated_at = ? WHERE team_id = ?", (now, tid))
+                    conn.commit()
+                out = {"ok": True, "team_id": tid, "message": "Wrap-Up hops capped."}
+            elif tname == "memport_hold_all":
+                if bool(args.get("hold")):
+                    _GLOBAL_HOLD.set()
+                else:
+                    _GLOBAL_HOLD.clear()
+                out = {"ok": True, "global_hold": _GLOBAL_HOLD.is_set()}
+            elif tname == "memport_read_draft":
+                rel = str(args.get("rel_path", "")).strip()
+                if not rel:
+                    dl = list_draft_files()
+                    rel = dl[0]["rel_path"] if dl else ""
+                doc = read_draft_file(rel) if rel else None
+                out = doc if doc else {"error": "Draft not found"}
+            else:
+                return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown tool: {tname}"}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}]}}
+        except Exception as exc:
+            return {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": str(exc)}]}}
+    return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unsupported MCP method: {method}"}}
+
+
+class MemportHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 20
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def _send_json(self, obj: Any, status: int = 200, close_conn: bool = False) -> None:
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close" if close_conn else "keep-alive")
+        self.end_headers()
+        self.wfile.write(raw)
+        if close_conn:
+            self.close_connection = True
+
+    def _send_html(self, content: str, status: int = 200) -> None:
+        raw = content.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            idx = HERE / "index.html"
+            if not idx.exists():
+                self._send_html("<h1>Proto-Memport index.html missing</h1>", 500)
+                return
+            self._send_html(idx.read_text(encoding="utf-8"))
+            return
+
+        if path == "/api/health":
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            return
+
+        if path == "/api/chat":
+            chan = qs.get("channel", ["ai-newsroom"])[0].strip() or "ai-newsroom"
+            limit = min(120, max(1, int(qs.get("limit", ["60"])[0])))
+            with _DB_LOCK, get_db() as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT ?",
+                        (chan, limit),
+                    ).fetchall()
+                ]
+                chans = [r[0] for r in conn.execute("SELECT DISTINCT channel FROM chat_messages ORDER BY channel ASC").fetchall()]
+            rows.reverse()
+            self._send_json({"channel": chan, "channels": chans, "messages": rows})
+            return
+
+        if path == "/api/hangar":
+            with _DB_LOCK, get_db() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM hangar ORDER BY pilot_id ASC").fetchall()]
+            self._send_json({"hangar": rows, "count": len(rows)})
+            return
+
+        if path == "/api/blueprints":
+            self._send_json({"blueprints": MISSION_BLUEPRINTS, "count": len(MISSION_BLUEPRINTS)})
+            return
+
+        m_texp = re.match(r"^/api/team/([^/]+)/export$", path)
+        if m_texp:
+            tid = urllib.parse.unquote(m_texp.group(1))
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Team '{tid}' not found"}, 404)
+                    return
+                t = dict(trow)
+                bays_r = [dict(r) for r in conn.execute("SELECT * FROM bays WHERE team_id = ? AND is_tower = 0 ORDER BY slot ASC", (tid,)).fetchall()]
+                res_r = [dict(r) for r in conn.execute("SELECT scope_type, scope_id, kind, label, uri, notes FROM resources WHERE (scope_type = 'team' AND scope_id = ?) OR scope_type = 'everyone'", (tid,)).fetchall()]
+                feeds_r = [dict(r) for r in conn.execute("SELECT source, url, filter_ai, enabled FROM team_feeds WHERE team_id = ?", (tid,)).fetchall()]
+            bp = {
+                "blueprint_id": t["team_id"],
+                "label": t["label"],
+                "description": t["description"],
+                "team_id": t["team_id"],
+                "mode": "manual" if t["mode"] == "autopilot" else t["mode"],
+                "max_followups": int(t.get("max_followups") or 2),
+                "masthead": t.get("masthead") or "",
+                "shared_cart_id": t.get("shared_cart_id") or "",
+                "exported_at": utc_now(),
+                "pilots": [
+                    {
+                        "bay_id": b["bay_id"],
+                        "label": b["label"],
+                        "role": b["role"],
+                        "model": b["model"],
+                        "cart_id": b["cart_id"],
+                        "fuel_preset": b["fuel_preset"],
+                        "hold_gate": bool(b["hold_gate"]),
+                        "auto_claim": bool(b["auto_claim"]),
+                        "tools": get_bay_tools(b),
+                    }
+                    for b in bays_r
+                ],
+                "resources": res_r,
+                "feeds": feeds_r,
+            }
+            self._send_json({"ok": True, "blueprint": bp})
+            return
+
+        if path == "/api/schedules":
+            with _DB_LOCK, get_db() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM schedules ORDER BY id DESC").fetchall()]
+            self._send_json({"schedules": rows, "count": len(rows)})
+            return
+
+        if path == "/api/models":
+            self._send_json({"models": list_ollama_models(force=True)})
+            return
+
+        if path == "/api/state":
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            self._send_json(build_state_snapshot(force_membot=force))
+            return
+
+        m_trail = re.match(r"^/api/bay/([^/]+)/trail$", path)
+        if m_trail:
+            bid = urllib.parse.unquote(m_trail.group(1))
+            self._send_json({"bay_id": bid, "steps": get_latest_flight_trail(bid)})
+            return
+
+        m_log = re.match(r"^/api/bay/([^/]+)/log$", path)
+        if m_log:
+            bid = urllib.parse.unquote(m_log.group(1))
+            limit = min(100, max(1, int(qs.get("limit", ["30"])[0])))
+            with _DB_LOCK, get_db() as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM flight_log WHERE bay_id = ? ORDER BY id DESC LIMIT ?",
+                        (bid, limit),
+                    ).fetchall()
+                ]
+            self._send_json({"bay_id": bid, "logs": rows})
+            return
+
+        if path.startswith("/api/cart/"):
+            cart_id = urllib.parse.unquote(path[len("/api/cart/") :]).strip("/")
+            query = qs.get("q", [""])[0].strip()
+            bay_id = qs.get("bay", [cart_id])[0].strip()
+            limit = min(100, max(1, int(qs.get("limit", ["30"])[0])))
+            offset = max(0, int(qs.get("offset", ["0"])[0]))
+            if query:
+                try:
+                    res = BRIDGE.search_membox(cart_id, query, top_k=min(10, limit))
+                    for mr in (res.get("meta", {}).get("results") or [])[:5]:
+                        if mr.get("id") is not None:
+                            record_hot_touch(bay_id, cart_id, int(mr["id"]), f"search:{query[:60]}")
+                    self._send_json({"cart_id": cart_id, "query": query, **res})
+                except Exception as exc:
+                    self._send_json({"cart_id": cart_id, "query": query, "error": str(exc)}, 502)
+                return
+            self._send_json(read_cart_passages_direct(cart_id, limit=limit, offset=offset))
+            return
+
+        if path == "/api/comms":
+            to_agent = qs.get("to", [""])[0].strip()
+            status_f = qs.get("status", [""])[0].strip()
+            limit = min(200, max(1, int(qs.get("limit", ["50"])[0])))
+            clauses, params = [], []
+            if to_agent:
+                clauses.append("(to_agent = ? OR to_agent = 'all')")
+                params.append(to_agent)
+            if status_f:
+                clauses.append("status = ?")
+                params.append(status_f)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            with _DB_LOCK, get_db() as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(f"SELECT * FROM comms {where} ORDER BY id DESC LIMIT ?", (*params, limit)).fetchall()
+                ]
+            if status_f == "open":
+                rows.sort(key=lambda r: (CONDITION_RANK.get(r["condition"], 9), r["id"]))
+            self._send_json({"comms": rows, "count": len(rows)})
+            return
+
+        if path == "/api/tickets":
+            status_f = qs.get("status", [""])[0].strip()
+            where = "WHERE status = ?" if status_f else ""
+            params = (status_f,) if status_f else ()
+            with _DB_LOCK, get_db() as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(f"SELECT * FROM tickets {where} ORDER BY id DESC LIMIT 60", params).fetchall()
+                ]
+            self._send_json({"tickets": rows, "count": len(rows)})
+            return
+
+        if path == "/api/transcript":
+            conv_id = qs.get("conv", [""])[0].strip()
+            limit = min(100, max(1, int(qs.get("limit", ["25"])[0])))
+            self._send_json(tail_transcript(conv_id, limit=limit))
+            return
+
+        if path == "/api/resources":
+            with _DB_LOCK, get_db() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM resources ORDER BY id ASC").fetchall()]
+            self._send_json({"resources": rows, "count": len(rows)})
+            return
+
+        m_tfeeds = re.match(r"^/api/team/([^/]+)/feeds$", path)
+        if m_tfeeds:
+            tid = urllib.parse.unquote(m_tfeeds.group(1))
+            self._send_json({"team_id": tid, "feeds": get_team_feeds(tid)})
+            return
+
+        if path == "/api/drafts":
+            rel = qs.get("path", [""])[0].strip()
+            if rel:
+                doc = read_draft_file(rel)
+                if not doc:
+                    self._send_json({"error": "Draft not found"}, 404)
+                    return
+                self._send_json(doc)
+                return
+            self._send_json({"drafts": list_draft_files()})
+            return
+
+        m_feed = re.match(r"^/(?:feed\.xml|feeds/([^/]+)\.xml)$", path)
+        if m_feed:
+            tid = urllib.parse.unquote(m_feed.group(1) or "ai-newsroom")
+            host = self.headers.get("Host") or f"127.0.0.1:{DEFAULT_PORT}"
+            xml_body = build_rss_feed_xml(team_id=tid, base_url=f"http://{host}").encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/rss+xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(xml_body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(xml_body)
+            return
+
+        self._send_json({"error": f"Unknown GET route: {path}"}, 404)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        body = self._read_json_body()
+        now = utc_now()
+
+        # POST /mcp (and /api/mcp) — Native Streamable-HTTP MCP server for Antigravity Desktop, Claude Code, and trusted agents!
+        if path in ("/mcp", "/api/mcp"):
+            resp_obj = handle_memport_mcp(body)
+            if resp_obj is None:
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                return
+            self._send_json(resp_obj, 200, close_conn=True)
+            return
+
+        # POST /api/chat — Discord-style Team Chat Room message (+ @mention live pilot/team dispatch!)
+        if path == "/api/chat":
+            chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
+            sender = str(body.get("sender", "Managing Editor")).strip() or "Managing Editor"
+            sender_kind = str(body.get("sender_kind", "human")).strip().lower() or "human"
+            text = str(body.get("text", "")).strip()
+            if not text:
+                self._send_json({"error": "text is required"}, 400)
+                return
+            mid = post_chat_message(chan, sender, text, sender_kind=sender_kind)
+            dispatched: list[str] = []
+            # Parse explicit @mentions (e.g. @ai-analyst, @ai-researcher, @ai-newsroom) for controlled turn-taking
+            mentions = list(dict.fromkeys(re.findall(r"@([a-zA-Z0-9._-]+)", text)))
+            if mentions:
+                with _DB_LOCK, get_db() as conn:
+                    bay_ids = {r[0] for r in conn.execute("SELECT bay_id FROM bays WHERE is_tower = 0").fetchall()}
+                    team_ids = {r[0] for r in conn.execute("SELECT team_id FROM teams").fetchall()}
+                for m_id in mentions[:2]:
+                    if m_id in team_ids:
+                        if re.match(r"^\s*/launch\b", text, flags=re.I):
+                            clean_b = re.sub(r"^\s*/launch\s*", "", text, flags=re.I).strip()
+                            ok, _ = launch_team_cycle(m_id, brief=f"[TEAM BRIEF from #{chan}/{sender}] {clean_b}")
+                            if ok:
+                                dispatched.append(f"team:{m_id}")
+                        else:
+                            # Conversational team ping (does NOT trigger full 3-stage pipeline!)
+                            with _DB_LOCK, get_db() as conn:
+                                tr = conn.execute("SELECT stage_order_json FROM teams WHERE team_id = ?", (m_id,)).fetchone()
+                            lead = ""
+                            try:
+                                stg = json.loads((tr["stage_order_json"] if tr else "[]") or "[]")
+                                lead = stg[0] if stg else ""
+                            except Exception:
+                                lead = ""
+                            if lead and lead in bay_ids:
+                                ok, _ = launch_bay_flight(
+                                    lead,
+                                    mission=f"[CHAT #{chan} @mention from {sender}] {text}\nReply concisely on behalf of the {m_id} crew in #{chan} (conversational check-in only — do not run a full production pipeline).",
+                                )
+                                if ok:
+                                    dispatched.append(lead)
+                    elif m_id in bay_ids:
+                        ok, _ = launch_bay_flight(m_id, mission=f"[CHAT #{chan} @mention from {sender}] {text}\nReply concisely and helpfully for the #{chan} chat room.")
+                        if ok:
+                            dispatched.append(m_id)
+            self._send_json({"ok": True, "id": mid, "channel": chan, "dispatched": dispatched}, 201)
+            return
+
+        # POST /api/blueprints/<blueprint_id>/deploy — Safely deploy a Starter Mission Blueprint (Hold-at-Gate & USER-ONLY preserved!)
+        m_bp = re.match(r"^/api/blueprints/([^/]+)/deploy$", path)
+        if m_bp:
+            bpid = urllib.parse.unquote(m_bp.group(1)).strip().lower()
+            bp = next((x for x in MISSION_BLUEPRINTS if x["blueprint_id"] == bpid), None)
+            if not bp:
+                self._send_json({"error": f"Blueprint '{bpid}' not found"}, 404)
+                return
+            installed_models = list_ollama_models()
+            fallback_m = installed_models[0] if installed_models else DEFAULT_MODEL
+            pilots = bp.get("pilots") or []
+            loaded_bays: list[str] = []
+            skipped_bays: list[str] = []
+            added_resources = 0
+            with _DB_LOCK, get_db() as conn:
+                cur_count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
+                needed = sum(1 for p in pilots if not conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (p["bay_id"],)).fetchone())
+                if cur_count + needed > 10:
+                    self._send_json({
+                        "error": f"Need {needed} free tarmac slot(s) to deploy '{bp['label']}' ({cur_count}/10 bays currently used). Park unused bays in Hangar first!",
+                    }, 409)
+                    return
+                max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
+                for p in pilots:
+                    exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (p["bay_id"],)).fetchone()
+                    if exists:
+                        conn.execute("UPDATE bays SET team_id = ?, updated_at = ? WHERE bay_id = ? AND is_tower = 0", (bp["team_id"], now, p["bay_id"]))
+                        skipped_bays.append(p["bay_id"])
+                        continue
+                    max_slot += 1
+                    mdl = p["model"] if p["model"] in installed_models else fallback_m
+                    fp, npt = resolve_fuel_tokens(p.get("fuel_preset", "standard"), None)
+                    aid = f"{_model_slug(mdl)}/{p['bay_id']}"
+                    gate_tag = " · 🚦 Hold at Gate ARMED" if p.get("hold_gate") else ""
+                    conn.execute(
+                        """
+                        INSERT INTO bays
+                          (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                           status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                           team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            p["bay_id"], max_slot, p["label"], p["role"], f"{p['role']},general",
+                            p["cart_id"], aid, mdl,
+                            f"Deployed from '{bp['label']}' Blueprint ({mdl}{gate_tag})",
+                            1 if p.get("auto_claim") else 0,
+                            bp["team_id"],
+                            1 if p.get("hold_gate") else 0,
+                            fp, npt, json.dumps(p.get("tools") or []), now,
+                        ),
+                    )
+                    loaded_bays.append(p["bay_id"])
+                stage_ids = [p["bay_id"] for p in pilots]
+                conn.execute(
+                    """
+                    INSERT INTO teams (team_id, label, description, mode, stage_order_json, max_followups,
+                                       active_cycle_id, cycle_hops, pending_bay_id, status, last_brief,
+                                       masthead, shared_cart_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', 'IDLE', '', '', ?, ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        label = excluded.label,
+                        description = excluded.description,
+                        stage_order_json = excluded.stage_order_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (bp["team_id"], bp["label"], bp["description"], bp.get("mode", "auto"), json.dumps(stage_ids), int(bp.get("max_followups", 1)), bp.get("shared_cart_id", ""), now),
+                )
+                for res_item in (bp.get("resources") or []):
+                    dup = conn.execute(
+                        "SELECT 1 FROM resources WHERE uri = ? AND scope_type = ? AND scope_id = ?",
+                        (res_item["uri"], res_item["scope_type"], res_item["scope_id"]),
+                    ).fetchone()
+                    if not dup:
+                        conn.execute(
+                            """
+                            INSERT INTO resources (scope_type, scope_id, kind, label, uri, notes, enabled, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                            """,
+                            (res_item["scope_type"], res_item["scope_id"], res_item["kind"], res_item["label"], res_item["uri"], res_item["notes"], now),
+                        )
+                        added_resources += 1
+                conn.commit()
+            post_chat_message(
+                "tower-lounge",
+                "Flight Control",
+                f"{bp['icon']} Deployed safety-first Blueprint **{bp['label']}** (`{bp['team_id']}` · {len(loaded_bays)} new bay(s), {added_resources} scoped resource(s)). {bp['safety_note']}",
+                sender_kind="system",
+            )
+            self._send_json({
+                "ok": True,
+                "blueprint_id": bpid,
+                "team_id": bp["team_id"],
+                "loaded_bays": loaded_bays,
+                "existing_bays": skipped_bays,
+                "added_resources": added_resources,
+                "message": f"{bp['icon']} Deployed '{bp['label']}' ({len(loaded_bays)} bay(s) loaded, {added_resources} resource(s) scoped)!",
+            }, 201)
+            return
+
+        # POST /api/hangar — Save a custom pilot profile into the unlimited Hangar library
+        if path == "/api/hangar":
+            label = str(body.get("label", "")).strip()
+            pid = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(body.get("pilot_id") or label).strip()).strip("-").lower()
+            if not pid:
+                self._send_json({"error": "label or pilot_id is required"}, 400)
+                return
+            role = str(body.get("role", "generalist")).strip().lower() or "generalist"
+            model = str(body.get("model", DEFAULT_MODEL)).strip() or DEFAULT_MODEL
+            cart_id = str(body.get("cart_id") or f"bay-{pid}").strip()
+            fp, npt = resolve_fuel_tokens(body.get("fuel_preset"), body.get("num_predict"))
+            tools = body.get("tools") if isinstance(body.get("tools"), list) else DEFAULT_TOOLS_BY_ROLE.get(role, DEFAULT_TOOLS_BY_ROLE["generalist"])
+            acls = classify_aircraft(model)["badge"]
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO hangar
+                      (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
+                       fuel_preset, num_predict, tools_json, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (pid, label or pid, role, f"{role},general", cart_id, model, acls, fp, npt, json.dumps(tools), str(body.get("description", "")).strip(), now),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "pilot_id": pid}, 201)
+            return
+
+        # POST /api/hangar/<pilot_id>/load — Load a Hangar pilot into an open worker Flight Bay slot (max 10)
+        m_hl = re.match(r"^/api/hangar/([^/]+)/load$", path)
+        if m_hl:
+            pid = urllib.parse.unquote(m_hl.group(1))
+            team_id = str(body.get("team_id", "")).strip()
+            with _DB_LOCK, get_db() as conn:
+                prow = conn.execute("SELECT * FROM hangar WHERE pilot_id = ?", (pid,)).fetchone()
+                if not prow:
+                    self._send_json({"error": f"Hangar pilot '{pid}' not found"}, 404)
+                    return
+                p = dict(prow)
+                count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
+                exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (pid,)).fetchone()
+                if not exists and count >= 10:
+                    self._send_json({"error": "All 10 worker bays are full — park an unused bay back to Hangar first."}, 409)
+                    return
+                max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
+                slot = max_slot + 1
+                agent_id = f"{_model_slug(p['model'])}/{pid}" if not p["model"].startswith("external/") else pid
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO bays
+                      (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                       status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                       team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', 0, 0, 0.0, '[]', ?, 0, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        pid, slot, p["label"], p["role"], p["capabilities"], p["cart_id"], agent_id, p["model"],
+                        f"Loaded from Hangar ({p['model']} · {p['aircraft_class']}) — ready for takeoff",
+                        team_id, p["fuel_preset"], p["num_predict"], p["tools_json"], now,
+                    ),
+                )
+                conn.commit()
+            append_flight_log(pid, "LOADED", f"Loaded from Hangar into Bay {slot} ({p['model']})")
+            self._send_json({"ok": True, "bay_id": pid, "slot": slot}, 201)
+            return
+
+        # POST /api/bay/<bay_id>/park — Park a worker bay back into the Hangar (preserves profile & Membot cart!)
+        m_park = re.match(r"^/api/bay/([^/]+)/park$", path)
+        if m_park:
+            bay_id = urllib.parse.unquote(m_park.group(1))
+            if _is_tower_bay(bay_id):
+                self._send_json({"error": "Controller's Chair bays cannot be parked in Hangar."}, 403)
+                return
+            with _DB_LOCK, get_db() as conn:
+                brow = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+                if not brow:
+                    self._send_json({"error": f"Bay '{bay_id}' not found"}, 404)
+                    return
+                b = dict(brow)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO hangar
+                      (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
+                       fuel_preset, num_predict, tools_json, description, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        b["bay_id"], b["label"], b["role"], b.get("capabilities", "general"), b["cart_id"],
+                        b.get("model", DEFAULT_MODEL), classify_aircraft(b.get("model", DEFAULT_MODEL))["badge"],
+                        b.get("fuel_preset", "standard"), int(b.get("num_predict") or 1536),
+                        b.get("tools_json") or "[]", f"Parked from Bay {b['slot']} (cart {b['cart_id']} preserved).", now,
+                    ),
+                )
+                conn.execute("DELETE FROM bays WHERE bay_id = ?", (bay_id,))
+                conn.commit()
+            self._send_json({"ok": True, "parked": bay_id, "message": f"Parked '{bay_id}' in Hangar (cart preserved, tarmac slot freed)."})
+            return
+
+        # POST /api/teams — Create or update a custom Team / Squadron (Team Builder!)
+        if path == "/api/teams":
+            label = str(body.get("label", "")).strip()
+            tid = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(body.get("team_id") or label).strip()).strip("-").lower()
+            if not tid:
+                self._send_json({"error": "Team label or team_id is required"}, 400)
+                return
+            desc = str(body.get("description", "")).strip()
+            mode = str(body.get("mode", "auto")).strip().lower()
+            if mode not in VALID_TEAM_MODES:
+                mode = "auto"
+            stages = [str(x).strip() for x in (body.get("stage_order") or []) if str(x).strip()]
+            max_f = max(0, min(6, int(body.get("max_followups", 2))))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO teams (team_id, label, description, mode, stage_order_json, max_followups,
+                                       active_cycle_id, cycle_hops, pending_bay_id, status, last_brief, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', 'IDLE', '', ?)
+                    ON CONFLICT(team_id) DO UPDATE SET
+                        label = excluded.label,
+                        description = excluded.description,
+                        mode = excluded.mode,
+                        stage_order_json = excluded.stage_order_json,
+                        max_followups = excluded.max_followups,
+                        updated_at = excluded.updated_at
+                    """,
+                    (tid, label or tid, desc, mode, json.dumps(stages), max_f, now),
+                )
+                for bid in stages:
+                    conn.execute("UPDATE bays SET team_id = ?, updated_at = ? WHERE bay_id = ? AND is_tower = 0", (tid, now, bid))
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "stage_order": stages}, 201)
+            return
+
+        # POST /api/schedules — Add a recurring or one-shot Flight Schedule
+        if path == "/api/schedules":
+            tid = str(body.get("team_id", "ai-newsroom")).strip() or "ai-newsroom"
+            label = str(body.get("label", "")).strip() or f"Scheduled {tid}"
+            stype = str(body.get("schedule_type", "interval")).strip().lower()
+            if stype not in ("interval", "daily", "once"):
+                stype = "interval"
+            ival = max(5, int(body.get("interval_min", 120) or 120))
+            d_hhmm = str(body.get("daily_hhmm", "06:00")).strip()
+            once_at = str(body.get("once_at", "")).strip()
+            brief = str(body.get("brief", "")).strip()
+            skip_u = 1 if body.get("skip_if_unchanged", True) else 0
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO schedules (team_id, label, schedule_type, interval_min, daily_hhmm, once_at,
+                                           brief, skip_if_unchanged, enabled, last_run_at, last_status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, '', 'ARMED', ?)
+                    """,
+                    (tid, label, stype, ival, d_hhmm, once_at, brief, skip_u, now),
+                )
+                sid = cur.lastrowid
+                conn.commit()
+            self._send_json({"ok": True, "id": sid, "label": label}, 201)
+            return
+
+        # POST /api/schedules/<id>/toggle — Enable/disable a schedule
+        m_stog = re.match(r"^/api/schedules/(\d+)/toggle$", path)
+        if m_stog:
+            sid = int(m_stog.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("UPDATE schedules SET enabled = ? WHERE id = ?", (1 if body.get("enabled") else 0, sid))
+                conn.commit()
+            self._send_json({"ok": True, "id": sid})
+            return
+
+        # POST /api/resources — add a scoped resource (URL, file, dir, tool, connector, note)
+        if path == "/api/resources":
+            scope_type = str(body.get("scope_type", "everyone")).strip().lower()
+            if scope_type not in VALID_RESOURCE_SCOPES:
+                self._send_json({"error": f"Invalid scope_type '{scope_type}'"}, 400)
+                return
+            scope_id = str(body.get("scope_id", "")).strip()
+            kind = str(body.get("kind", "url")).strip().lower()
+            if kind not in VALID_RESOURCE_KINDS:
+                self._send_json({"error": f"Invalid kind '{kind}'"}, 400)
+                return
+            label = str(body.get("label", "")).strip()
+            uri = str(body.get("uri", "")).strip()
+            notes = str(body.get("notes", "")).strip()
+            if not label or not uri:
+                self._send_json({"error": "label and uri are required"}, 400)
+                return
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO resources (scope_type, scope_id, kind, label, uri, notes, enabled, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (scope_type, scope_id, kind, label, uri, notes, now),
+                )
+                rid = cur.lastrowid
+                conn.commit()
+            self._send_json({"ok": True, "id": rid, "label": label, "scope_type": scope_type, "scope_id": scope_id}, 201)
+            return
+
+        # POST /api/resources/<id>/toggle — enable/disable or change resource scope
+        m_rtog = re.match(r"^/api/resources/(\d+)/toggle$", path)
+        if m_rtog:
+            rid = int(m_rtog.group(1))
+            with _DB_LOCK, get_db() as conn:
+                if "enabled" in body:
+                    conn.execute("UPDATE resources SET enabled = ? WHERE id = ?", (1 if body["enabled"] else 0, rid))
+                if "scope_type" in body and str(body["scope_type"]).lower() in VALID_RESOURCE_SCOPES:
+                    conn.execute(
+                        "UPDATE resources SET scope_type = ?, scope_id = ? WHERE id = ?",
+                        (str(body["scope_type"]).lower(), str(body.get("scope_id", "")).strip(), rid),
+                    )
+                conn.commit()
+            self._send_json({"ok": True, "id": rid})
+            return
+
+        # POST /api/hold-all — Master HOLD ALL / ABORT toggle in top ATC bar
+        if path == "/api/hold-all":
+            hold = bool(body.get("hold", not _GLOBAL_HOLD.is_set()))
+            if hold:
+                _GLOBAL_HOLD.set()
+            else:
+                _GLOBAL_HOLD.clear()
+            self._send_json({"ok": True, "global_hold": _GLOBAL_HOLD.is_set()})
+            return
+
+        # POST /api/carts/create-missing — Preflight Hangar: create missing carts via Membot create_cartridge
+        if path == "/api/carts/create-missing":
+            req_cart = str(body.get("cart_id", "")).strip()
+            targets: list[tuple[str, str]] = []
+            with _DB_LOCK, get_db() as conn:
+                rows = conn.execute("SELECT bay_id, label, role, cart_id FROM bays WHERE is_tower = 0").fetchall()
+            for r in rows:
+                cid = (r["cart_id"] or "").strip()
+                if not cid:
+                    continue
+                if req_cart and cid != req_cart:
+                    continue
+                if not resolve_cart_file(cid):
+                    targets.append((cid, f"Memport worker cartridge for {r['label']} (bay={r['bay_id']}, role={r['role']})."))
+            results = []
+            for cid, brief in targets:
+                try:
+                    results.append(BRIDGE.create_and_mount_cart(cid, briefing=brief))
+                except Exception as exc:
+                    results.append({"cart_id": cid, "ok": False, "message": str(exc)})
+            self._send_json({"ok": all(r.get("ok") for r in results), "created": results})
+            return
+
+        # POST /api/team/<team_id>/launch — launch a full Team cycle
+        m_tl = re.match(r"^/api/team/([^/]+)/launch$", path)
+        if m_tl:
+            tid = urllib.parse.unquote(m_tl.group(1))
+            brief = str(body.get("brief", "")).strip()
+            principal = str(body.get("principal", "")).strip() or "Managing Editor"
+            fp = body.get("fuel_preset")
+            np_raw = body.get("num_predict")
+            np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
+            ok, msg = launch_team_cycle(tid, brief=brief, num_predict_override=np_ov, principal=principal)
+            self._send_json({"ok": ok, "team_id": tid, "message": msg}, 202 if ok else 409)
+            return
+
+        # POST /api/team/<team_id>/settings — update Masthead & Optional Shared Team Blackboard Cart
+        m_tset = re.match(r"^/api/team/([^/]+)/settings$", path)
+        if m_tset:
+            tid = urllib.parse.unquote(m_tset.group(1))
+            created_res = None
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Team '{tid}' not found"}, 404)
+                    return
+                if "masthead" in body:
+                    conn.execute(
+                        "UPDATE teams SET masthead = ?, updated_at = ? WHERE team_id = ?",
+                        (str(body.get("masthead") or "").strip()[:120], now, tid),
+                    )
+                if "shared_cart_id" in body:
+                    scid = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(body.get("shared_cart_id") or "").strip()).strip("-").lower()
+                    conn.execute(
+                        "UPDATE teams SET shared_cart_id = ?, updated_at = ? WHERE team_id = ?",
+                        (scid, now, tid),
+                    )
+                conn.commit()
+                updated = dict(conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone())
+            scid_now = (updated.get("shared_cart_id") or "").strip()
+            if scid_now and body.get("create_cart") and not resolve_cart_file(scid_now):
+                try:
+                    created_res = BRIDGE.create_and_mount_cart(
+                        scid_now,
+                        briefing=f"Shared Team Blackboard cartridge for Memport team '{updated['label']}' ({tid}).",
+                    )
+                except Exception as exc:
+                    created_res = {"ok": False, "cart_id": scid_now, "message": str(exc)}
+            self._send_json({
+                "ok": True,
+                "team_id": tid,
+                "masthead": updated.get("masthead", ""),
+                "shared_cart_id": scid_now,
+                "created_cart": created_res,
+            })
+            return
+
+        # POST /api/team/<team_id>/mode — change team mode (manual | auto | autopilot) & max_followups
+        m_tm = re.match(r"^/api/team/([^/]+)/mode$", path)
+        if m_tm:
+            tid = urllib.parse.unquote(m_tm.group(1))
+            mode = str(body.get("mode", "")).strip().lower()
+            if mode and mode not in VALID_TEAM_MODES:
+                self._send_json({"error": f"Invalid mode '{mode}'. Use manual, auto, or autopilot."}, 400)
+                return
+            with _DB_LOCK, get_db() as conn:
+                if mode:
+                    conn.execute("UPDATE teams SET mode = ?, updated_at = ? WHERE team_id = ?", (mode, now, tid))
+                if "max_followups" in body:
+                    mf = max(0, min(6, int(body["max_followups"])))
+                    conn.execute("UPDATE teams SET max_followups = ?, updated_at = ? WHERE team_id = ?", (mf, now, tid))
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "mode": mode})
+            return
+
+        # POST /api/team/<team_id>/resume — clear Hold-at-Gate and launch pending bay
+        m_tr = re.match(r"^/api/team/([^/]+)/resume$", path)
+        if m_tr:
+            tid = urllib.parse.unquote(m_tr.group(1))
+            ok, msg = resume_team_gate(tid)
+            self._send_json({"ok": ok, "team_id": tid, "message": msg}, 202 if ok else 409)
+            return
+
+        # POST /api/team/<team_id>/wrap-up — TV Producer "Wrap it up!" cue (caps hops + tells crew to close cleanly)
+        m_wu = re.match(r"^/api/team/([^/]+)/wrap-up$", path)
+        if m_wu:
+            tid = urllib.parse.unquote(m_wu.group(1))
+            note = str(body.get("note", "")).strip() or (
+                "[WRAP UP — PRODUCER SIGNAL] Stop exploring new tangents and do NOT request further follow-up hops. "
+                "Synthesize what we have right now and hand straight to the final stage for a crisp closing wrap-up!"
+            )
+            target_bays: list[str] = []
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Team '{tid}' not found"}, 404)
+                    return
+                team = dict(trow)
+                try:
+                    stages = json.loads(team.get("stage_order_json") or "[]")
+                except Exception:
+                    stages = []
+                # Max out cycle_hops so _advance_team_relay stops backward follow-ups and advances straight to finish
+                conn.execute(
+                    "UPDATE teams SET cycle_hops = max_followups, updated_at = ? WHERE team_id = ?",
+                    (now, tid),
+                )
+                # Queue wrap-up cue for downstream stages (middle + final stage)
+                target_bays = stages[1:] if len(stages) > 1 else stages
+                for bid in target_bays:
+                    conn.execute(
+                        """
+                        INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                        VALUES ('managing-editor', ?, 'order', 'yellow', ?, ?, 'open', ?, ?)
+                        """,
+                        (bid, note, f"team:{tid}:wrap-up", now, now),
+                    )
+                conn.commit()
+            for bid in target_bays:
+                append_flight_log(bid, "WRAP_UP", f"Producer Wrap-Up signal queued for {tid} (follow-up hops capped)")
+            self._send_json({"ok": True, "team_id": tid, "notified": target_bays, "message": f"🌀 Wrap-Up signal sent to {', '.join(target_bays)} — follow-up detours halted!"})
+            return
+
+        # POST /api/team/<team_id>/feeds — add an RSS/Atom feed (+ optional live probe)
+        m_tf_add = re.match(r"^/api/team/([^/]+)/feeds$", path)
+        if m_tf_add:
+            tid = urllib.parse.unquote(m_tf_add.group(1))
+            source = str(body.get("source", "")).strip()
+            url = str(body.get("url", "")).strip()
+            filter_ai = 1 if body.get("filter_ai") else 0
+            do_probe = bool(body.get("probe", True))
+            if not url:
+                self._send_json({"error": "Feed URL is required"}, 400)
+                return
+            if not source:
+                parsed_u = urllib.parse.urlparse(url)
+                source = parsed_u.netloc.replace("www.", "") or "Custom Feed"
+            probe_res = probe_rss_feed(url, filter_ai=bool(filter_ai)) if do_probe else {"ok": True}
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO team_feeds (team_id, source, url, filter_ai, enabled, created_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    """,
+                    (tid, source, url, filter_ai, now),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "source": source, "url": url, "probe": probe_res}, 201)
+            return
+
+        # POST /api/team/<team_id>/feeds/<id>/toggle — enable/disable or toggle AI filter
+        m_tf_tog = re.match(r"^/api/team/([^/]+)/feeds/(\d+)/toggle$", path)
+        if m_tf_tog:
+            tid = urllib.parse.unquote(m_tf_tog.group(1))
+            fid = int(m_tf_tog.group(2))
+            with _DB_LOCK, get_db() as conn:
+                if "enabled" in body:
+                    conn.execute("UPDATE team_feeds SET enabled = ? WHERE id = ? AND team_id = ?", (1 if body["enabled"] else 0, fid, tid))
+                if "filter_ai" in body:
+                    conn.execute("UPDATE team_feeds SET filter_ai = ? WHERE id = ? AND team_id = ?", (1 if body["filter_ai"] else 0, fid, tid))
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "id": fid})
+            return
+
+        # POST /api/team/<team_id>/ack — Principal acknowledges completion and officially releases Team task-lock!
+        m_tack = re.match(r"^/api/team/([^/]+)/ack$", path)
+        if m_tack:
+            tid = urllib.parse.unquote(m_tack.group(1))
+            principal = str(body.get("principal") or "Managing Editor").strip()[:60]
+            tlabel = tid
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT label FROM teams WHERE team_id = ?", (tid,)).fetchone()
+                if trow:
+                    tlabel = trow["label"]
+                conn.execute(
+                    """
+                    UPDATE teams
+                       SET status = 'IDLE', locked_by = '', active_cycle_id = '',
+                           pending_bay_id = '', autopilot_done = 0, updated_at = ?
+                     WHERE team_id = ?
+                    """,
+                    (now, tid),
+                )
+                conn.commit()
+            post_chat_message(
+                tid,
+                "Flight Control",
+                f"✅ **{principal}** acknowledged completion and released **{tlabel}** back to `IDLE` (bays unlocked for new briefs & Job Tickets).",
+                sender_kind="system",
+            )
+            self._send_json({"ok": True, "team_id": tid, "status": "IDLE", "released_by": principal})
+            return
+
+        # POST /api/team/<team_id>/stop — abort active cycle cleanly & release lock
+        m_ts = re.match(r"^/api/team/([^/]+)/stop$", path)
+        if m_ts:
+            tid = urllib.parse.unquote(m_ts.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    "UPDATE teams SET status = 'IDLE', locked_by = '', active_cycle_id = '', pending_bay_id = '', updated_at = ? WHERE team_id = ?",
+                    (now, tid),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "status": "IDLE"})
+            return
+
+        # POST /api/bays — Dock a new worker agent into an open slot (up to 10 worker bays)
+        if path == "/api/bays":
+            label = str(body.get("label", "")).strip()
+            bay_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(body.get("bay_id") or label).strip()).strip("-").lower()
+            if not bay_id:
+                self._send_json({"error": "bay_id or label is required"}, 400)
+                return
+            if _is_tower_bay(bay_id):
+                self._send_json({"error": f"'{bay_id}' is a protected Controller's Chair bay."}, 403)
+                return
+            role = str(body.get("role", "generalist")).strip().lower() or "generalist"
+            capabilities = str(body.get("capabilities", f"{role},general")).strip()
+            cart_id = str(body.get("cart_id") or f"bay-{bay_id}").strip()
+            model = str(body.get("model") or DEFAULT_MODEL).strip()
+            team_id = str(body.get("team_id", "")).strip()
+            auto_claim = 1 if body.get("auto_claim") else 0
+            fp, np_tok = resolve_fuel_tokens(body.get("fuel_preset"), body.get("num_predict"))
+            agent_id = f"{_model_slug(model)}/{bay_id}" if not model.startswith("external/") else bay_id
+            with _DB_LOCK, get_db() as conn:
+                count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
+                exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+                if not exists and count >= 10:
+                    self._send_json({"error": "All 10 worker flight bays are occupied. Clear a bay first."}, 409)
+                    return
+                max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
+                slot = int(body.get("slot", max_slot + 1))
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO bays
+                      (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                       status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                       team_id, is_tower, hold_gate, fuel_preset, num_predict, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, 0, ?, ?, ?)
+                    """,
+                    (
+                        bay_id,
+                        slot,
+                        label or bay_id,
+                        role,
+                        capabilities,
+                        cart_id,
+                        agent_id,
+                        model,
+                        f"Docked ({model} · {fp} {np_tok} tok) — ready for takeoff",
+                        auto_claim,
+                        team_id,
+                        fp,
+                        np_tok,
+                        now,
+                    ),
+                )
+                conn.commit()
+            append_flight_log(bay_id, "DOCKED", f"Docked into bay slot {slot} (model={model}, cart={cart_id}, fuel={fp}/{np_tok})")
+            self._send_json({"ok": True, "bay_id": bay_id, "slot": slot}, 201)
+            return
+
+        # POST /api/bay/<bay_id>/config — update model / fuel / hold_gate / auto_claim / team_id live
+        m_cfg = re.match(r"^/api/bay/([^/]+)/config$", path)
+        if m_cfg:
+            bay_id = urllib.parse.unquote(m_cfg.group(1))
+            if _is_tower_bay(bay_id) and not bool(body.get("confirm_tower", False)):
+                self._send_json(
+                    {
+                        "ok": False,
+                        "requires_tower_confirm": True,
+                        "error": f"'{bay_id}' is a Controller's Chair (ATC Tower) bay — confirm before altering ATC config.",
+                    },
+                    409,
+                )
+                return
+            updates: dict[str, Any] = {}
+            for k in ("label", "role", "capabilities", "cart_id", "model", "team_id"):
+                if k in body and body[k] is not None:
+                    updates[k] = str(body[k]).strip()
+            if "auto_claim" in body:
+                updates["auto_claim"] = 1 if body["auto_claim"] else 0
+            if "hold_gate" in body:
+                updates["hold_gate"] = 1 if body["hold_gate"] else 0
+            if "fuel_preset" in body or "num_predict" in body:
+                fp, np_tok = resolve_fuel_tokens(body.get("fuel_preset"), body.get("num_predict"))
+                updates["fuel_preset"] = fp
+                updates["num_predict"] = np_tok
+            if "tools" in body and isinstance(body["tools"], list):
+                clean_tools = [str(x).strip() for x in body["tools"] if str(x).strip() in ALL_PILOT_TOOLS]
+                updates["tools_json"] = json.dumps(clean_tools)
+            if "model" in updates and not updates["model"].startswith("external/"):
+                updates["agent_id"] = f"{_model_slug(updates['model'])}/{bay_id}"
+            update_bay_fields(bay_id, **updates)
+            append_flight_log(bay_id, "CONFIG", f"Updated bay config: {updates}")
+            self._send_json({"ok": True, "bay_id": bay_id, "updated": updates})
+            return
+
+        # POST /api/bay/<bay_id>/takeoff — launch real local Ollama pilot!
+        m_to = re.match(r"^/api/bay/([^/]+)/takeoff$", path)
+        if m_to:
+            bay_id = urllib.parse.unquote(m_to.group(1))
+            mission = str(body.get("mission", "")).strip()
+            ticket_id = body.get("ticket_id")
+            fp = body.get("fuel_preset")
+            np_raw = body.get("num_predict")
+            np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
+            confirm_tower = bool(body.get("confirm_tower", False))
+            if _is_tower_bay(bay_id) and not confirm_tower:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "requires_tower_confirm": True,
+                        "bay_id": bay_id,
+                        "message": f"Are you sure you want to send Controller's Chair '{bay_id}' on this task instead of minding the store?",
+                    },
+                    409,
+                )
+                return
+            ok, msg = launch_bay_flight(
+                bay_id,
+                mission=mission,
+                ticket_id=int(ticket_id) if ticket_id else None,
+                num_predict_override=np_ov,
+                override_hold=bool(body.get("override_hold", False)),
+                confirm_tower=confirm_tower,
+            )
+            self._send_json({"ok": ok, "bay_id": bay_id, "message": msg}, 202 if ok else 409)
+            return
+
+        # POST /api/bay/<bay_id>/save-trail — imprint latest flight footsteps as a reusable Playbook/Trace into personal cart
+        m_st = re.match(r"^/api/bay/([^/]+)/save-trail$", path)
+        if m_st:
+            bay_id = urllib.parse.unquote(m_st.group(1))
+            steps = get_latest_flight_trail(bay_id)
+            if not steps:
+                self._send_json({"ok": False, "error": f"No flight trail recorded yet for '{bay_id}'"}, 404)
+                return
+            with _DB_LOCK, get_db() as conn:
+                brow = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+            if not brow:
+                self._send_json({"ok": False, "error": f"Bay '{bay_id}' not found"}, 404)
+                return
+            bay = dict(brow)
+            cart_id = bay.get("cart_id") or bay_id
+            lines = [f"[TRACE / PLAYBOOK | bay={bay_id} | model={bay.get('model')} | saved={now}]"]
+            for idx, st in enumerate(steps, 1):
+                lines.append(f"{idx}. [{st['phase']}] ({st['created_at']}) {st['message']}")
+                if st.get("detail") and st["phase"] in ("WEB_FETCH", "PRIMARY_READ", "WEATHER_FETCH"):
+                    lines.append("   " + str(st["detail"])[:380].replace("\n", " | "))
+            trace_text = "\n".join(lines)[:6000]
+            try:
+                imp_out = BRIDGE.imprint(
+                    cart_id=cart_id,
+                    text=trace_text,
+                    agent_id=bay.get("agent_id") or bay_id,
+                    tags=f"memport,trace,playbook,bay:{bay_id}",
+                    reasoning="Reusable flight step trail (footprints) saved to personal cartridge by ATC.",
+                    origin="agent",
+                )
+                append_flight_log(bay_id, "TRAIL_SAVED", f"Saved {len(steps)}-step playbook trace to {cart_id}", detail=imp_out)
+                self._send_json({"ok": True, "bay_id": bay_id, "cart_id": cart_id, "steps": len(steps), "message": imp_out})
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        # POST /api/bay/<bay_id>/land — mark landed / pause auto_claim
+        m_land = re.match(r"^/api/bay/([^/]+)/land$", path)
+        if m_land:
+            bay_id = urllib.parse.unquote(m_land.group(1))
+            update_bay_fields(bay_id, status="LANDED", auto_claim=0, ticker="Landed on ATC command")
+            append_flight_log(bay_id, "LANDED", "Landed by ATC / Managing Editor")
+            self._send_json({"ok": True, "bay_id": bay_id, "status": "LANDED"})
+            return
+
+        # POST /api/bay/<bay_id>/status — general status/ticker update
+        m_bay = re.match(r"^/api/bay/([^/]+)/status$", path)
+        if m_bay:
+            bay_id = urllib.parse.unquote(m_bay.group(1))
+            updates = {}
+            for k in ("label", "role", "capabilities", "cart_id", "agent_id", "model", "conv_id", "ticker", "last_thought"):
+                if k in body:
+                    updates[k] = body[k]
+            if "status" in body:
+                updates["status"] = str(body["status"]).upper()
+            if "hot_topics" in body:
+                updates["hot_json"] = json.dumps(body["hot_topics"], ensure_ascii=False)
+            update_bay_fields(bay_id, **updates)
+            self._send_json({"ok": True, "bay_id": bay_id, "updated_at": now})
+            return
+
+        # POST /api/comms — push an intra-agent message or [Encourage]/[Elaborate]/[Order]
+        if path == "/api/comms":
+            from_agent = str(body.get("from_agent", "managing-editor")).strip() or "managing-editor"
+            to_agent = str(body.get("to_agent", "all")).strip() or "all"
+            kind = str(body.get("kind", "message")).strip().lower()
+            condition = str(body.get("condition", "green")).strip().lower()
+            if condition not in VALID_CONDITIONS:
+                condition = "green"
+            text = str(body.get("text", "")).strip()
+            ref = str(body.get("ref", "")).strip()
+            reply_to = body.get("reply_to")
+            auto_takeoff = bool(body.get("auto_takeoff", False))
+            if not text:
+                if kind == "encourage":
+                    text = "[ENCOURAGE] Strong trajectory — keep going deeper along this line of inquiry."
+                elif kind == "elaborate":
+                    text = "[ELABORATE] Broaden scope sideways — explore adjacent angles, counterpoints, and industry links."
+                else:
+                    self._send_json({"error": "text is required"}, 400)
+                    return
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, reply_to, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                    """,
+                    (from_agent, to_agent, kind, condition, text, ref, reply_to, now, now),
+                )
+                msg_id = cur.lastrowid
+                conn.commit()
+            launched = False
+            launch_msg = ""
+            if auto_takeoff and to_agent != "all":
+                fp = body.get("fuel_preset")
+                np_raw = body.get("num_predict")
+                np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
+                if to_agent.startswith("team:"):
+                    tid = to_agent[len("team:") :].strip()
+                    launched, launch_msg = launch_team_cycle(tid, brief="", num_predict_override=np_ov)
+                elif not _is_tower_bay(to_agent):
+                    launched, launch_msg = launch_bay_flight(to_agent, num_predict_override=np_ov)
+            self._send_json(
+                {
+                    "ok": True,
+                    "id": msg_id,
+                    "to_agent": to_agent,
+                    "kind": kind,
+                    "launched": launched,
+                    "launch_message": launch_msg,
+                    "created_at": now,
+                },
+                201,
+            )
+            return
+
+        # POST /api/comms/<id>/ack
+        m_ack = re.match(r"^/api/comms/(\d+)/ack$", path)
+        if m_ack:
+            cid = int(m_ack.group(1))
+            new_status = str(body.get("status", "resolved")).strip().lower()
+            if new_status not in ("open", "ack", "resolved"):
+                new_status = "resolved"
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("UPDATE comms SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, cid))
+                conn.commit()
+            self._send_json({"ok": True, "id": cid, "status": new_status})
+            return
+
+        # POST /api/tickets — post a new Job Ticket
+        if path == "/api/tickets":
+            created_by = str(body.get("created_by", "managing-editor")).strip() or "managing-editor"
+            capability = str(body.get("capability", "any")).strip().lower() or "any"
+            condition = str(body.get("condition", "green")).strip().lower()
+            if condition not in VALID_CONDITIONS:
+                condition = "green"
+            title = str(body.get("title", "")).strip()
+            t_body = str(body.get("body", "")).strip() or title
+            ref = str(body.get("ref", "")).strip()
+            if not title:
+                self._send_json({"error": "title is required"}, 400)
+                return
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO tickets (created_by, capability, condition, title, body, ref, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                    """,
+                    (created_by, capability, condition, title, t_body, ref, now, now),
+                )
+                tid = cur.lastrowid
+                conn.commit()
+            self._send_json({"ok": True, "id": tid, "status": "open", "created_at": now}, 201)
+            return
+
+        # POST /api/tickets/<id>/claim — atomic claim (+ optional immediate takeoff)
+        m_claim = re.match(r"^/api/tickets/(\d+)/claim$", path)
+        if m_claim:
+            tid = int(m_claim.group(1))
+            bay_id = str(body.get("bay_id", "")).strip()
+            auto_launch = bool(body.get("auto_launch", True))
+            if not bay_id:
+                self._send_json({"error": "bay_id is required"}, 400)
+                return
+            if _is_tower_bay(bay_id) and not bool(body.get("confirm_tower", False)):
+                self._send_json(
+                    {
+                        "ok": False,
+                        "requires_tower_confirm": True,
+                        "error": f"Are you sure you want to assign Controller's Chair '{bay_id}' to Ticket #{tid} instead of minding the store?",
+                    },
+                    409,
+                )
+                return
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    "UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+                    (bay_id, now, tid),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    self._send_json({"ok": False, "error": "Ticket already claimed or not found"}, 409)
+                    return
+            append_flight_log(bay_id, "TICKET_CLAIM", f"Claimed Job Ticket #{tid}")
+            launched, launch_msg = (launch_bay_flight(bay_id, ticket_id=tid) if auto_launch else (False, ""))
+            self._send_json({"ok": True, "id": tid, "claimed_by": bay_id, "launched": launched, "message": launch_msg})
+            return
+
+        # POST /api/tickets/<id>/complete
+        m_done = re.match(r"^/api/tickets/(\d+)/complete$", path)
+        if m_done:
+            tid = int(m_done.group(1))
+            result_ref = str(body.get("result_ref", "")).strip()
+            summary = str(body.get("summary", "")).strip()
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    "UPDATE tickets SET status = 'done', result_ref = ?, summary = ?, updated_at = ? WHERE id = ?",
+                    (result_ref, summary, now, tid),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "id": tid, "status": "done"})
+            return
+
+        self._send_json({"error": f"Unknown POST route: {path}"}, 404)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        m_sdel = re.match(r"^/api/schedules/(\d+)$", parsed.path)
+        if m_sdel:
+            sid = int(m_sdel.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("DELETE FROM schedules WHERE id = ?", (sid,))
+                conn.commit()
+            self._send_json({"ok": True, "deleted_schedule_id": sid})
+            return
+        m_hdel = re.match(r"^/api/hangar/([^/]+)$", parsed.path)
+        if m_hdel:
+            pid = urllib.parse.unquote(m_hdel.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("DELETE FROM hangar WHERE pilot_id = ?", (pid,))
+                conn.commit()
+            self._send_json({"ok": True, "deleted_pilot_id": pid})
+            return
+        m_tdel = re.match(r"^/api/team/([^/]+)$", parsed.path)
+        if m_tdel:
+            tid = urllib.parse.unquote(m_tdel.group(1))
+            if tid == "ai-newsroom":
+                self._send_json({"error": "Default 'ai-newsroom' team cannot be deleted."}, 403)
+                return
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("UPDATE bays SET team_id = '' WHERE team_id = ?", (tid,))
+                conn.execute("DELETE FROM teams WHERE team_id = ?", (tid,))
+                conn.commit()
+            self._send_json({"ok": True, "deleted_team_id": tid})
+            return
+        m_rdel = re.match(r"^/api/resources/(\d+)$", parsed.path)
+        if m_rdel:
+            rid = int(m_rdel.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("DELETE FROM resources WHERE id = ?", (rid,))
+                conn.commit()
+            self._send_json({"ok": True, "deleted_resource_id": rid})
+            return
+        m_tf_del = re.match(r"^/api/team/([^/]+)/feeds/(\d+)$", parsed.path)
+        if m_tf_del:
+            tid = urllib.parse.unquote(m_tf_del.group(1))
+            fid = int(m_tf_del.group(2))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("DELETE FROM team_feeds WHERE id = ? AND team_id = ?", (fid, tid))
+                conn.commit()
+            self._send_json({"ok": True, "team_id": tid, "deleted_feed_id": fid})
+            return
+        m_del = re.match(r"^/api/bay/([^/]+)$", parsed.path)
+        if m_del:
+            bay_id = urllib.parse.unquote(m_del.group(1))
+            if _is_tower_bay(bay_id):
+                self._send_json({"error": f"'{bay_id}' is a protected Controller's Chair (ATC Tower) bay and cannot be undocked."}, 403)
+                return
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("DELETE FROM bays WHERE bay_id = ?", (bay_id,))
+                conn.commit()
+            self._send_json({"ok": True, "undocked": bay_id})
+            return
+        self._send_json({"error": f"Unknown DELETE route: {parsed.path}"}, 404)
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Proto-Memport v0.5.1 ATC Mission Control server.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--membot-url", default=DEFAULT_MEMBOT_URL)
+    parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
+    args = parser.parse_args()
+
+    BRIDGE.url = args.membot_url
+    init_db(DB_PATH)
+    threading.Thread(target=_auto_claim_loop, args=(args.ollama_url,), daemon=True, name="auto-claim").start()
+    threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
+
+    srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
+    print(f"Proto-Memport v0.5 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
+    print(f"  Membot MCP : {BRIDGE.url}", flush=True)
+    print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
+    print(f"  Cloudflare : {'CONFIGURED' if cf_configured() else 'ready (set CF_ACCOUNT_ID + CF_API_TOKEN)'}", flush=True)
+    print(f"  Ollama API : {args.ollama_url} (models: {', '.join(list_ollama_models(args.ollama_url))})", flush=True)
+    print(f"  Cartridges : {CARTRIDGES_DIR}", flush=True)
+    print(f"  Comms DB   : {DB_PATH}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nProto-Memport stopped.", flush=True)
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

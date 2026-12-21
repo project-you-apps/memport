@@ -1,0 +1,33 @@
+# Local runtime state & SQLite WAL databases
+memport_bus.db
+memport_bus.db-*
+*.db
+*.db-wal
+*.db-shm
+
+# Generated drafts & local email HTML exports
+drafts/*.md
+drafts/*.html
+*.email.html
+
+# Local Membot cartridges & journals
+cartridges/
+*.cart.npz
+*.npz
+*.pkl
+*.journal.jsonl
+*.journal.jsonl.*
+*_manifest.json
+*.generation.json
+
+# Secrets & environment files
+.env
+.env.*
+
+# Python / OS noise
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,105 @@
+# Concept Cluster: Memport Front-End Design (`CC-memport-frontend-design`)
+
+*Created: 2026-12-18 · Living Concept Cluster (CC) for semantic recall & cartridge search*  
+*Topics: UI/UX architecture, Edward Tufte information density, Apple-style visual calm, progressive disclosure, Adobe floating palettes, agentic OS overlay design*
+
+---
+
+## CC-01 · Core Design Tension: "Fighter Jet Cockpit" vs. Calm Clarity
+Proto-Memport v0.1–v0.5 proved the functional architecture (Air Traffic Control over persistent Membot cartridges), but like most engineering-first control rooms, its interface currently looks like an F-16 cockpit: dozens of bordered buttons, competing status pills, inputs, and telemetry fields visible at identical visual weight all at once.
+
+**The design challenge:** Memport is genuinely information-rich — multiple autonomous pilots, live GPU/cloud routing, persistent cartridges, Hot Stacks, step trails, RSS wires, scoped resources, schedules, and chat rooms all matter. The goal is **NOT** to dumb Memport down into a toy single-prompt chat box, nor to bury the user in utilitarian developer chrome. The goal is to achieve **Apple-caliber calm and approachability** while preserving **Tufte-caliber analytical depth**.
+
+---
+
+## CC-02 · Why Tufte and Apple Actually Agree (Data-Ink vs. Chrome-Ink)
+It feels like Edward Tufte's passion for high information density argues against Apple's minimalist restraint — until you separate **data-ink** from **chrome-ink**:
+- **Chrome-ink (bad):** Boxed button borders, repetitive labels, heavy card outlines, 6+ competing neon colors, and idle controls that sit permanently on screen even when untouched. Both Tufte *and* Apple despise chrome-ink!
+- **Data-ink (good):** Status signals, sparklines, compact timestamps, clean typographic hierarchy, live model/cost indicators, and real content previews.
+- **Synthesis rule:** Strip 80% of visible boxes/borders/buttons at rest so the *actual information* (who is flying, what they found, where a decision is waiting) carries 100% of the visual contrast.
+
+---
+
+## CC-03 · Dual-Surface Architecture: "Desk View" vs. "Flight Deck"
+Rather than forcing one compromised layout to serve both a first-time visitor and a power operator, render **two deliberate views over the exact same backend state** (1-click toggle or `⌘K` / `Ctrl+K`):
+1. **Desk / Studio View (Friendly Default):**
+   - Output and conversation front-and-center (Chat Room or Editorial Drafts taking ~70% of the viewport).
+   - A slim, calm crew strip (avatar + name + 1 subtle status dot per pilot — zero bordered buttons at rest).
+   - One unified command bar at the bottom (`Ask a pilot, broadcast to a team, or launch a brief...`).
+   - Looks immediately welcoming to a friend, executive, or non-technical managing editor.
+2. **Flight Deck View (Tufte Pro Mode):**
+   - High-density small-multiples across bays, teams, schedules, and cartridges.
+   - Inline Tufte sparklines (token velocity, latency trends, daily neuron burn, Hot Stack hit frequency).
+   - Full Radio Bus, Job Tickets board, Scoped Resources inspector, and detachable Floating Palettes.
+
+---
+
+## CC-04 · Restrained Color Palette, Typography & Alert Semantics
+Right now, `cyan`, `amber`, `green`, `purple`, `red`, and `blue` all appear simultaneously across healthy resting states, causing visual fatigue and masking real alerts.
+- **Neutral architectural canvas:** Warm dark slate (or optional crisp Daylight Light Mode!) with subtle hairline dividers (`rgba(255,255,255,0.06)`) instead of heavy glowing boxes.
+- **One primary accent color** for interactive focus and active flight motion.
+- **Reserve semantic color strictly for real state changes:**
+  - Quiet gray = idle / landed / healthy (no bright green badges shouting "everything is normal!").
+  - Soft pulsing accent = actively flying / thinking.
+  - Warm amber = waiting on human attention (queued cue, Hold at Gate, budget threshold).
+  - Crimson = genuine error requiring intervention.
+- **Typography carries hierarchy:** Generous line-height for readable drafts/chat; crisp tabular monospace strictly for IDs, timestamps, token counts, and costs.
+
+---
+
+## CC-05 · Progressive Disclosure for Bay Cards, Crew & The Hangar
+Every worker bay has rich metadata (model, aircraft class, fuel preset, tool allowlist, auto-claim, Hold-at-Gate, cart pattern count, run duration, ticker, thought preview, recent logs) — none of which all need to appear simultaneously in the left rail.
+- **Resting state (2 lines max):** Pilot name + tiny status dot + subtle 1-line live ticker/role.
+- **Hover / Selected state:** Reveal 2–3 primary actions (`Take Off`, `Inspect`, `Detach ❐`) smoothly without shifting layout.
+- **Deep configuration:** Lives cleanly inside the **Floating Palette (`❐`)** or right-hand Inspector drawer (model selector, fuel preset, tool allowlist checkboxes, `Hold at Gate`, `Auto-Claim`, `Park in Hangar`).
+- **The Hangar separation:** Keep the active tarmac clean (only the pilots currently needed for today's work), while unlimited specialist aircraft wait calmly in The Hangar until loaded.
+
+---
+
+## CC-06 · Adobe-Style Floating Palettes & Saved Workspace Layouts
+Power users managing multiple autonomous crews benefit from spatial memory — knowing *where* a pilot or monitor lives on screen (like Photoshop / InDesign / Logic Pro palettes).
+- Detachable floating bay palettes should evolve into clean, frosted-glass (`backdrop-filter: blur`) inspector panels featuring:
+  - Live streaming thinking/output tokens.
+  - Compact Top-5 Hot Stack strip.
+  - Fuel/latency micro-gauge and mini steering input (`Encourage` / `Elaborate` / custom note).
+- **Saved Workspace Layouts:** Let users save & switch named layouts (e.g., *"Morning Editorial"*, *"Deep Coding Review"*, *"Multi-Team Monitor"*) stored locally so arranging palettes is a one-time investment.
+
+---
+
+## CC-07 · Designing Trust: The Guarded Controller's Chair (ATC Tower)
+High-value core memory cartridges (`antigravity-control`, `antigravity-agent`) and frontier supervising LLMs must *look and feel* architecturally distinct from disposable worker bays:
+- Elevated placement ("Tower" vs. "Tarmac") with subtle prestige styling (soft halo, restrained gold/violet hairline) rather than noisy warning tape.
+- Physically excluded from worker automation (`Auto-Claim`, Team relays) by default.
+- Gentle, respectful confirmation guard (*"Are you sure you want to send the Controller's Chair on this task instead of minding the store?"*) — protective without feeling patronizing or locked-down.
+
+---
+
+## CC-08 · Visualizing Persistent Memory Without Clutter (Hot Stack, Footprints & Why Notes)
+Memory is Memport's superpower — the UI should make *continuity* tangible and intuitive, not look like a raw SQL dump:
+- **Hot Stack ("Working Memory"):** Render as a compact horizontal pill strip or Tufte heat-bar of the Top-5 active concepts/passages — click any item to peek at the exact passage and its **Why Note** (`reasoning`).
+- **Footprints ("Step Trails"):** Keep the bay ticker concise (`TERSE` default), and let clicking the ticker expand a crisp vertical timeline of footprints (tool fetches → cart reads → model run → imprint) with 1-click **`Save Trail as Playbook`**.
+- **Attribution & Epistemic Provenance:** Always attach lightweight `agent_id` + model + Why Note metadata on hover/expand so humans and Frontier Finishers immediately trust *why* a memory exists.
+
+---
+
+## CC-09 · Conversational Steering & Managing Editor Flow
+Managing autonomous teams feels most natural when it mirrors a real newsroom or studio, not a batch job queue:
+- **Discord-style Team Chat Room** as the natural social hub where humans, multiple local/cloud pilots, and the Controller's Chair converse in shared context (with clickable Markdown links, live typing indicators, and inline `Wrap Up` floor control).
+- **Managing Editor Interjections:** Clicking a yellow peer handoff cue lets the human steer *how* the handoff executes (*"Great idea — add 2 sentences at the end, don't rewrite the piece!"*) without killing the running workflow.
+- **Non-interrupting notes:** Queue supplemental orders behind an `IN_FLIGHT` pilot cleanly so the user never has to wait for a flight to finish just to leave feedback.
+
+---
+
+## CC-10 · Onboarding Without Overwhelm (Self-Demoing App)
+Even an Apple-clean interface needs gentle orientation when introducing new mental models (Cartridges, Teams, Hold-at-Gate, Hot Stacks):
+- **Game-style Interactive Preflight Walkthrough** on first launch that walks the user through a live demo using the app itself (skippable anytime, re-launchable from `? Help`).
+- **Plain-English hover tooltips** on every non-obvious control — zero unexplained acronyms or internal jargon.
+- **Searchable Flight Manual (`? Help`)** that answers questions in 2 seconds without leaving the app.
+
+---
+
+## CC-11 · Open Design Questions & Future Visual Explorations
+- **Daylight / Editorial Light Theme:** Would a crisp paper-white / warm-alabaster light mode make Editorial Drafts, Newsroom reading, and business demos feel dramatically less "cyberpunk terminal"?
+- **Unified Command Palette (`⌘K` / `Ctrl+K`):** Could a single Raycast/Linear-style command bar replace half the top-bar buttons (`Hangar`, `Resources`, `Schedules`, `Feeds`, `Switch View`, `Launch Team`)?
+- **Visual Team Pipeline Graph:** Instead of text arrows (`ai-researcher → ai-analyst → ai-journalist`), render a calm horizontal node strip where an animated light pulse glides from node to node during `AUTO` relays (and pauses visually at a glowing amber gate icon when `Hold at Gate` is armed).
+- **Ambient Motion Discipline:** Keep idle state 100% still; use motion strictly to communicate live inference, relay handoffs, or newly landed drafts.
