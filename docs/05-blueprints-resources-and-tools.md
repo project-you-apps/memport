@@ -4,12 +4,13 @@
 
 ---
 
-## 1. The Hangar vs. 10 Active Flight Bays (`🏠 Hangar & Teams`)
+## 1. Team Hangars vs. 10 Active Flight Bays (`🏠 Hangar & Teams`)
 
 Memport separates **storage** from the **active tarmac**:
 - **10 Active Worker Bays** live on the tarmac so your workspace stays scannable and responsive.
-- **The Hangar** holds an **unlimited library** of saved pilot profiles (pre-seeded with `Fact Checker`, `Portland Local Scout`, `Copy Editor & Masthead`, `Code & QA Auditor`, and `Cloudflare Wire Scout`).
-- Click **`+ Load to Bay`** in the Hangar to bring any pilot onto the tarmac; click **`🏠 Park`** inside a Floating Palette (`❐`) to free its tarmac slot while preserving its profile and Membot cartridge intact!
+- **Team Hangars (`🏠 Team Hangar`):** Store an **unlimited library of waiting teams** off the tarmac. Click **`🏠 Park Team`** on any idle Team Deck (or inside `🏠 Hangar & Teams`) to park the entire crew in one click — preserving every pilot's Membot cartridge, model, fuel, tool allowlist, **`🚦 Hold at Gate`** safety flag, RSS feeds, masthead, and scoped resources!
+- **Live Slot-Fit & Atomic Team Swaps (`⇄ Swap`):** Every parked team shows exact tarmac capacity math (`Needs 6 bays · only 4/10 free`). Check one or more idle active teams to park and roll the incoming team onto the tarmac in **one atomic transaction** — Memport verifies `free_bays + freed_bays >= incoming_size` before moving a single bay (and refuses to park any running, holding, or task-locked team!).
+- **Individual Solo Pilots (`✈ Solo Pilots`):** Holds an unlimited library of individual saved pilot profiles (`+ Load to Bay` / `🏠 Park`).
 - **Aircraft-Class Badges:** Pilots are automatically rated by model weight (`🛩 C1 · Cessna` for 7B–8B / fast cloud scouts, `🚁 C2 · Heli` for 12B–24B, `✈ C3 · Heavy` for 27B–32B+, `🏛 C4 · Frontier` for external frontier models).
 
 ---

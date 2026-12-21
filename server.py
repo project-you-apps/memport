@@ -633,7 +633,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
             if col not in cols:
                 conn.execute(f"ALTER TABLE bays ADD COLUMN {col} {ddl}")
 
-        # Forward-migrate teams table cleanly (v0.5.1 Masthead + Shared Team Blackboard Cart)
+        # Forward-migrate teams table cleanly (v0.5.1 Masthead + Shared Team Blackboard Cart, v0.6.5 Team Hangars)
         tcols = {row[1] for row in conn.execute("PRAGMA table_info(teams)").fetchall()}
         for col, ddl in (
             ("masthead", "TEXT NOT NULL DEFAULT ''"),
@@ -641,9 +641,19 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("autopilot_runs", "INTEGER NOT NULL DEFAULT 3"),
             ("autopilot_done", "INTEGER NOT NULL DEFAULT 0"),
             ("locked_by", "TEXT NOT NULL DEFAULT ''"),
+            ("parked", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in tcols:
                 conn.execute(f"ALTER TABLE teams ADD COLUMN {col} {ddl}")
+
+        # Forward-migrate hangar table so parked pilots preserve Hold-at-Gate & Auto-Claim safety flags
+        hcols = {row[1] for row in conn.execute("PRAGMA table_info(hangar)").fetchall()}
+        for col, ddl in (
+            ("hold_gate", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_claim", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in hcols:
+                conn.execute(f"ALTER TABLE hangar ADD COLUMN {col} {ddl}")
 
         now = utc_now()
         # Seed default scoped Resources & Connectors if empty
@@ -3528,6 +3538,8 @@ def launch_team_cycle(
         if not trow:
             return False, f"Team '{team_id}' not found."
         team = dict(trow)
+        if int(team.get("parked") or 0):
+            return False, f"Team '{team['label']}' is parked in the Team Hangar — roll it out onto the tarmac first!"
         # Multiplayer Principal Task-Lock: prevent another principal from hijacking a running or awaiting-ack team!
         cur_lock = (team.get("locked_by") or "").strip()
         if (
@@ -3975,6 +3987,320 @@ def render_simple_markdown(md: str) -> str:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# TEAM HANGARS (WHOLE-TEAM PARK / ROLL OUT / ATOMIC SWAP — v0.6.5)
+# ─────────────────────────────────────────────────────────────────────────────
+
+MAX_WORKER_BAYS = 10
+
+
+def _next_open_slots(conn: sqlite3.Connection, count: int) -> list[int]:
+    used = {
+        int(r[0])
+        for r in conn.execute("SELECT slot FROM bays WHERE is_tower = 0").fetchall()
+        if r[0] is not None
+    }
+    slots = [s for s in range(1, MAX_WORKER_BAYS + 1) if s not in used]
+    nxt = max(used, default=MAX_WORKER_BAYS) + 1
+    while len(slots) < count:
+        slots.append(nxt)
+        nxt += 1
+    return slots[:count]
+
+
+def _blueprint_pilot_lookup() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for bp in MISSION_BLUEPRINTS:
+        for p in bp.get("pilots") or []:
+            out[p["bay_id"]] = p
+    return out
+
+
+def _team_stage_order(team_row: dict[str, Any]) -> list[str]:
+    try:
+        stages = json.loads(team_row.get("stage_order_json") or "[]")
+        if isinstance(stages, list):
+            return [str(x).strip() for x in stages if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _park_team_in_conn(conn: sqlite3.Connection, team_id: str, now: str) -> tuple[bool, str, dict[str, Any]]:
+    trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+    if not trow:
+        return False, f"Team '{team_id}' not found.", {}
+    t = dict(trow)
+    if int(t.get("parked") or 0):
+        return False, f"Team '{t['label']}' is already parked in the Team Hangar.", {}
+    if t.get("status") in ("RUNNING", "HOLDING"):
+        return False, f"Cannot park '{t['label']}' while status is {t['status']} — Stop or finish the active pass first.", {}
+    locked_by = (t.get("locked_by") or "").strip()
+    if locked_by:
+        return False, f"Cannot park '{t['label']}' while task-locked by '{locked_by}' — click ✓ Ack & Release first.", {}
+
+    stages = _team_stage_order(t)
+    member_rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM bays WHERE is_tower = 0 AND team_id = ? ORDER BY slot ASC, bay_id ASC",
+            (team_id,),
+        ).fetchall()
+    ]
+    member_map = {m["bay_id"]: m for m in member_rows}
+    # Also capture any stage_order bay still sitting on tarmac
+    for pid in stages:
+        if pid not in member_map:
+            r = conn.execute("SELECT * FROM bays WHERE is_tower = 0 AND bay_id = ?", (pid,)).fetchone()
+            if r:
+                member_map[pid] = dict(r)
+
+    flying = [b["bay_id"] for b in member_map.values() if b.get("status") == "IN_FLIGHT"]
+    if flying:
+        return False, f"Cannot park '{t['label']}' while bay(s) {', '.join(flying)} are IN_FLIGHT.", {}
+
+    ordered_ids = [pid for pid in stages if pid in member_map] + [
+        bid for bid in member_map.keys() if bid not in stages
+    ]
+    if not ordered_ids and not stages:
+        return False, f"Team '{t['label']}' has no bays to park.", {}
+
+    # Preserve canonical stage order if team had active members beyond stage_order_json
+    final_stages = stages if stages else ordered_ids
+    for bid in ordered_ids:
+        b = member_map[bid]
+        mdl = b.get("model") or DEFAULT_MODEL
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO hangar
+              (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
+               fuel_preset, num_predict, tools_json, description, created_at, hold_gate, auto_claim)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                b["bay_id"],
+                b["label"],
+                b["role"],
+                b.get("capabilities", "general"),
+                b["cart_id"],
+                mdl,
+                classify_aircraft(mdl)["badge"],
+                b.get("fuel_preset", "standard"),
+                int(b.get("num_predict") or 1536),
+                b.get("tools_json") or "[]",
+                f"Parked with team '{team_id}' (cart {b['cart_id']} preserved).",
+                now,
+                int(b.get("hold_gate") or 0),
+                int(b.get("auto_claim") or 0),
+            ),
+        )
+        conn.execute("DELETE FROM bays WHERE bay_id = ? AND is_tower = 0", (bid,))
+
+    conn.execute(
+        """
+        UPDATE teams
+        SET parked = 1, status = 'PARKED', stage_order_json = ?,
+            active_cycle_id = '', pending_bay_id = '', updated_at = ?
+        WHERE team_id = ?
+        """,
+        (json.dumps(final_stages), now, team_id),
+    )
+    msg = f"🏠 Parked team '{t['label']}' in Team Hangar ({len(ordered_ids)} tarmac bay(s) freed; carts & rules preserved)."
+    return True, msg, {"team_id": team_id, "label": t["label"], "parked_bays": ordered_ids}
+
+
+def _validate_swap_out_teams_in_conn(
+    conn: sqlite3.Connection,
+    swap_out_team_ids: list[str],
+    incoming_team_id: str,
+    incoming_pilot_ids: set[str],
+) -> tuple[bool, str, list[dict[str, Any]], int]:
+    """Validate every requested swap-out team and count unique tarmac bays they will free."""
+    seen: set[str] = set()
+    swap_teams: list[dict[str, Any]] = []
+    freed_bays: set[str] = set()
+    for raw_sid in swap_out_team_ids:
+        sid = str(raw_sid or "").strip()
+        if not sid or sid == incoming_team_id or sid in seen:
+            continue
+        seen.add(sid)
+        srow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (sid,)).fetchone()
+        if not srow:
+            return False, f"Swap-out team '{sid}' not found.", [], 0
+        st = dict(srow)
+        if int(st.get("parked") or 0):
+            return False, f"Swap-out team '{st['label']}' is already parked in the Team Hangar.", [], 0
+        if st.get("status") in ("RUNNING", "HOLDING"):
+            return False, f"Cannot swap out '{st['label']}' while it is {st['status']}.", [], 0
+        if (st.get("locked_by") or "").strip():
+            return False, f"Cannot swap out '{st['label']}' while task-locked by '{st['locked_by']}' — Ack & Release first.", [], 0
+        s_members = [
+            dict(r)
+            for r in conn.execute("SELECT bay_id, status FROM bays WHERE is_tower = 0 AND team_id = ?", (sid,)).fetchall()
+        ]
+        flying = [m["bay_id"] for m in s_members if m.get("status") == "IN_FLIGHT"]
+        if flying:
+            return False, f"Cannot swap out '{st['label']}' while {', '.join(flying)} are IN_FLIGHT.", [], 0
+        for m in s_members:
+            if m["bay_id"] not in incoming_pilot_ids:
+                freed_bays.add(m["bay_id"])
+        swap_teams.append(st)
+    return True, "", swap_teams, len(freed_bays)
+
+
+def _rollout_team_in_conn(
+    conn: sqlite3.Connection,
+    team_id: str,
+    swap_out_team_ids: list[str],
+    installed_models: list[str],
+    now: str,
+) -> tuple[bool, str, dict[str, Any]]:
+    trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+    if not trow:
+        return False, f"Team '{team_id}' not found.", {}
+    t = dict(trow)
+    stages = _team_stage_order(t)
+    if not stages:
+        return False, f"Team '{t['label']}' has no recorded stage pilots to roll out.", {}
+
+    active_bays = {
+        r[0]
+        for r in conn.execute("SELECT bay_id FROM bays WHERE is_tower = 0").fetchall()
+    }
+    needed_new = [pid for pid in stages if pid not in active_bays]
+    cur_count = len(active_bays)
+    free_now = max(0, MAX_WORKER_BAYS - cur_count)
+
+    ok_sw, err_sw, swap_teams, freed_by_swaps = _validate_swap_out_teams_in_conn(
+        conn, swap_out_team_ids, team_id, set(stages)
+    )
+    if not ok_sw:
+        return False, err_sw, {}
+
+    free_after = free_now + freed_by_swaps
+    if free_after < len(needed_new):
+        deficit = len(needed_new) - free_after
+        if swap_teams:
+            sw_names = ", ".join(st["label"] for st in swap_teams)
+            return (
+                False,
+                f"Won't fit: '{t['label']}' needs {len(needed_new)} tarmac bay(s), and parking [{sw_names}] only frees {freed_by_swaps} ({free_after}/{len(needed_new)} available). Park {deficit} more bay(s) or pick another idle team.",
+                {"needed": len(needed_new), "free_after": free_after},
+            )
+        return (
+            False,
+            f"Won't fit: '{t['label']}' needs {len(needed_new)} tarmac bay(s), but only {free_now}/{MAX_WORKER_BAYS} free ({cur_count}/{MAX_WORKER_BAYS} used). Pick an idle team to swap out or park {deficit} bay(s) first!",
+            {"needed": len(needed_new), "free_now": free_now},
+        )
+
+    # Atomic swap: park selected active team(s) first
+    parked_summaries: list[dict[str, Any]] = []
+    for st in swap_teams:
+        ok_p, err_p, info_p = _park_team_in_conn(conn, st["team_id"], now)
+        if not ok_p:
+            return False, err_p, {}
+        parked_summaries.append(info_p)
+
+    # Load all missing pilots for this team from Hangar (or Blueprint fallback)
+    bp_pilots = _blueprint_pilot_lookup()
+    fallback_m = installed_models[0] if installed_models else DEFAULT_MODEL
+    open_slots = _next_open_slots(conn, len(needed_new))
+    slot_iter = iter(open_slots)
+    loaded_bays: list[str] = []
+
+    for pid in stages:
+        if conn.execute("SELECT 1 FROM bays WHERE bay_id = ? AND is_tower = 0", (pid,)).fetchone():
+            conn.execute("UPDATE bays SET team_id = ?, updated_at = ? WHERE bay_id = ? AND is_tower = 0", (team_id, now, pid))
+            continue
+        hrow = conn.execute("SELECT * FROM hangar WHERE pilot_id = ?", (pid,)).fetchone()
+        slot = next(slot_iter)
+        if hrow:
+            h = dict(hrow)
+            mdl = h.get("model") or fallback_m
+            if not mdl.startswith("cf/") and not mdl.startswith("external/") and installed_models and mdl not in installed_models:
+                mdl = fallback_m
+            fp, npt = resolve_fuel_tokens(h.get("fuel_preset"), h.get("num_predict"))
+            aid = f"{_model_slug(mdl)}/{pid}" if not mdl.startswith("external/") else pid
+            hold_g = int(h.get("hold_gate") or 0)
+            auto_c = int(h.get("auto_claim") or 0)
+            gate_tag = " · 🚦 Hold at Gate ARMED" if hold_g else ""
+            conn.execute(
+                """
+                INSERT INTO bays
+                  (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                   status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                   team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid, slot, h["label"], h["role"], h.get("capabilities") or "general",
+                    h["cart_id"], aid, mdl,
+                    f"Rolled out from Team Hangar ({mdl}{gate_tag})",
+                    auto_c, team_id, hold_g, fp, npt, h.get("tools_json") or "[]", now,
+                ),
+            )
+            loaded_bays.append(pid)
+        elif pid in bp_pilots:
+            p = bp_pilots[pid]
+            mdl = p["model"] if (not installed_models or p["model"] in installed_models) else fallback_m
+            fp, npt = resolve_fuel_tokens(p.get("fuel_preset", "standard"), None)
+            aid = f"{_model_slug(mdl)}/{pid}"
+            hold_g = 1 if p.get("hold_gate") else 0
+            auto_c = 1 if p.get("auto_claim") else 0
+            gate_tag = " · 🚦 Hold at Gate ARMED" if hold_g else ""
+            conn.execute(
+                """
+                INSERT INTO bays
+                  (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                   status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                   team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid, slot, p["label"], p["role"], f"{p['role']},general",
+                    p["cart_id"], aid, mdl,
+                    f"Rolled out from Team Hangar ({mdl}{gate_tag})",
+                    auto_c, team_id, hold_g, fp, npt, json.dumps(p.get("tools") or []), now,
+                ),
+            )
+            loaded_bays.append(pid)
+        else:
+            # Minimal safe fallback if a custom pilot was deleted from hangar
+            aid = f"{_model_slug(fallback_m)}/{pid}"
+            conn.execute(
+                """
+                INSERT INTO bays
+                  (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
+                   status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
+                   team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
+                VALUES (?, ?, ?, 'generalist', 'general', ?, ?, ?, '', 'READY', ?, '', 0, 0, 0.0, '[]', ?, 0, 0, 'standard', 1536, ?, ?)
+                """,
+                (
+                    pid, slot, pid, f"bay-{pid}", aid, fallback_m,
+                    f"Rolled out from Team Hangar ({fallback_m})",
+                    team_id, json.dumps(DEFAULT_TOOLS_BY_ROLE["generalist"]), now,
+                ),
+            )
+            loaded_bays.append(pid)
+
+    conn.execute(
+        "UPDATE teams SET parked = 0, status = 'IDLE', updated_at = ? WHERE team_id = ?",
+        (now, team_id),
+    )
+    swap_note = (
+        f" (swapped out {', '.join(p['label'] for p in parked_summaries)})"
+        if parked_summaries
+        else ""
+    )
+    msg = f"🛫 Rolled out '{t['label']}' onto the tarmac ({len(loaded_bays)} bay(s) active){swap_note}!"
+    return True, msg, {
+        "team_id": team_id,
+        "label": t["label"],
+        "loaded_bays": loaded_bays,
+        "swapped_out": parked_summaries,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # STATE SNAPSHOT & HTTP HANDLER
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -4087,6 +4413,17 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             if not cart_exists and cid:
                 missing_carts.append({"bay_id": b["bay_id"], "label": b["label"], "cart_id": cid, "role": b["role"]})
 
+    db_worker_count = len(worker_bays)
+    # Hide carts that belong to parked Hangar pilots or team shared blackboards from passive "Solo / Discovered Carts"
+    for hr in hangar_rows:
+        hcid = (hr.get("cart_id") or "").strip()
+        if hcid:
+            known_carts.add(hcid)
+    for tr in team_rows:
+        sc = (tr.get("shared_cart_id") or "").strip()
+        if sc:
+            known_carts.add(sc)
+
     next_slot = max((b["slot"] for b in worker_bays), default=0) + 1
     for cid, d_info in sorted(disk_carts.items()):
         if cid in known_carts or len(worker_bays) >= 10:
@@ -4141,6 +4478,12 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
     for fr in feed_rows:
         feeds_by_team.setdefault(fr["team_id"], []).append(fr)
 
+    active_by_team: dict[str, list[dict[str, Any]]] = {}
+    for wb in worker_bays[:db_worker_count]:
+        tid_w = wb.get("team_id") or ""
+        if tid_w:
+            active_by_team.setdefault(tid_w, []).append(wb)
+
     teams: list[dict[str, Any]] = []
     for t in team_rows:
         try:
@@ -4156,6 +4499,13 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             if sm_info
             else (sd_info["manifest_count"] if sd_info and sd_info.get("manifest_count") is not None else 0)
         )
+        is_parked = bool(t.get("parked"))
+        t_members = active_by_team.get(t["team_id"], [])
+        any_flying = any(m.get("status") == "IN_FLIGHT" or m.get("is_flying") for m in t_members)
+        t_status = "PARKED" if is_parked else t.get("status", "IDLE")
+        t_locked = (t.get("locked_by") or "").strip()
+        crew_size = max(len(stage_order), len(t_members))
+        can_park = (not is_parked) and (t_status not in ("RUNNING", "HOLDING")) and (not t_locked) and (not any_flying) and (len(t_members) > 0)
         teams.append(
             {
                 "team_id": t["team_id"],
@@ -4163,14 +4513,18 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
                 "description": t["description"],
                 "mode": t["mode"],
                 "stage_order": stage_order,
+                "parked": is_parked,
+                "crew_size": crew_size,
+                "active_members": len(t_members),
+                "can_park": can_park,
                 "max_followups": int(t.get("max_followups", 2)),
                 "active_cycle_id": t.get("active_cycle_id", ""),
                 "cycle_hops": int(t.get("cycle_hops", 0)),
                 "autopilot_runs": int(t.get("autopilot_runs") or 3),
                 "autopilot_done": int(t.get("autopilot_done") or 0),
-                "locked_by": (t.get("locked_by") or "").strip(),
+                "locked_by": t_locked,
                 "pending_bay_id": t.get("pending_bay_id", ""),
-                "status": t.get("status", "IDLE"),
+                "status": t_status,
                 "last_brief": t.get("last_brief", ""),
                 "masthead": (t.get("masthead") or "").strip(),
                 "shared_cart_id": scid,
@@ -4205,7 +4559,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.6.4",
+        "version": "0.6.5",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -4213,6 +4567,9 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
         "membraine_ok": MEMBRAINE.check_health(force=force_membot),
         "gpu_busy": _OLLAMA_LOCK.locked(),
         "global_hold": _GLOBAL_HOLD.is_set(),
+        "tarmac_max": MAX_WORKER_BAYS,
+        "tarmac_used": db_worker_count,
+        "tarmac_free": max(0, MAX_WORKER_BAYS - db_worker_count),
         "fuel_presets": FUEL_PRESETS,
         "all_pilot_tools": list(ALL_PILOT_TOOLS),
         "all_carts": all_carts_list,
@@ -4416,7 +4773,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.5", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat":
@@ -4699,25 +5056,43 @@ class MemportHandler(BaseHTTPRequestHandler):
             installed_models = list_ollama_models()
             fallback_m = installed_models[0] if installed_models else DEFAULT_MODEL
             pilots = bp.get("pilots") or []
+            swap_out_ids = body.get("swap_out_team_ids") if isinstance(body.get("swap_out_team_ids"), list) else []
             loaded_bays: list[str] = []
             skipped_bays: list[str] = []
+            swapped_out_info: list[dict[str, Any]] = []
             added_resources = 0
             with _DB_LOCK, get_db() as conn:
                 cur_count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
                 needed = sum(1 for p in pilots if not conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (p["bay_id"],)).fetchone())
-                if cur_count + needed > 10:
+                incoming_ids = {p["bay_id"] for p in pilots}
+                ok_sw, err_sw, swap_teams, freed_by_swaps = _validate_swap_out_teams_in_conn(
+                    conn, swap_out_ids, bp["team_id"], incoming_ids
+                )
+                if not ok_sw:
+                    self._send_json({"error": err_sw}, 409)
+                    return
+                free_now = max(0, MAX_WORKER_BAYS - cur_count)
+                free_after = free_now + freed_by_swaps
+                if free_after < needed:
+                    deficit = needed - free_after
                     self._send_json({
-                        "error": f"Need {needed} free tarmac slot(s) to deploy '{bp['label']}' ({cur_count}/10 bays currently used). Park unused bays in Hangar first!",
+                        "error": f"Won't fit: '{bp['label']}' needs {needed} free tarmac bay(s) ({free_after}/{MAX_WORKER_BAYS} available). Pick an idle team to swap into the Team Hangar or free {deficit} more bay(s)!",
                     }, 409)
                     return
-                max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
+                for st in swap_teams:
+                    ok_p, err_p, info_p = _park_team_in_conn(conn, st["team_id"], now)
+                    if not ok_p:
+                        self._send_json({"error": err_p}, 409)
+                        return
+                    swapped_out_info.append(info_p)
+                open_slots = iter(_next_open_slots(conn, needed))
                 for p in pilots:
                     exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (p["bay_id"],)).fetchone()
                     if exists:
                         conn.execute("UPDATE bays SET team_id = ?, updated_at = ? WHERE bay_id = ? AND is_tower = 0", (bp["team_id"], now, p["bay_id"]))
                         skipped_bays.append(p["bay_id"])
                         continue
-                    max_slot += 1
+                    slot = next(open_slots)
                     mdl = p["model"] if p["model"] in installed_models else fallback_m
                     fp, npt = resolve_fuel_tokens(p.get("fuel_preset", "standard"), None)
                     aid = f"{_model_slug(mdl)}/{p['bay_id']}"
@@ -4731,7 +5106,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
                         """,
                         (
-                            p["bay_id"], max_slot, p["label"], p["role"], f"{p['role']},general",
+                            p["bay_id"], slot, p["label"], p["role"], f"{p['role']},general",
                             p["cart_id"], aid, mdl,
                             f"Deployed from '{bp['label']}' Blueprint ({mdl}{gate_tag})",
                             1 if p.get("auto_claim") else 0,
@@ -4746,12 +5121,14 @@ class MemportHandler(BaseHTTPRequestHandler):
                     """
                     INSERT INTO teams (team_id, label, description, mode, stage_order_json, max_followups,
                                        active_cycle_id, cycle_hops, pending_bay_id, status, last_brief,
-                                       masthead, shared_cart_id, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', 'IDLE', '', '', ?, ?)
+                                       masthead, shared_cart_id, parked, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, '', 0, '', 'IDLE', '', '', ?, 0, ?)
                     ON CONFLICT(team_id) DO UPDATE SET
                         label = excluded.label,
                         description = excluded.description,
                         stage_order_json = excluded.stage_order_json,
+                        parked = 0,
+                        status = CASE WHEN teams.status = 'PARKED' THEN 'IDLE' ELSE teams.status END,
                         updated_at = excluded.updated_at
                     """,
                     (bp["team_id"], bp["label"], bp["description"], bp.get("mode", "auto"), json.dumps(stage_ids), int(bp.get("max_followups", 1)), bp.get("shared_cart_id", ""), now),
@@ -4831,8 +5208,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                 if not exists and count >= 10:
                     self._send_json({"error": "All 10 worker bays are full — park an unused bay back to Hangar first."}, 409)
                     return
-                max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
-                slot = max_slot + 1
+                slot = _next_open_slots(conn, 1)[0]
                 agent_id = f"{_model_slug(p['model'])}/{pid}" if not p["model"].startswith("external/") else pid
                 conn.execute(
                     """
@@ -4840,12 +5216,13 @@ class MemportHandler(BaseHTTPRequestHandler):
                       (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
                        status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
                        team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', 0, 0, 0.0, '[]', ?, 0, 0, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid, slot, p["label"], p["role"], p["capabilities"], p["cart_id"], agent_id, p["model"],
                         f"Loaded from Hangar ({p['model']} · {p['aircraft_class']}) — ready for takeoff",
-                        team_id, p["fuel_preset"], p["num_predict"], p["tools_json"], now,
+                        int(p.get("auto_claim") or 0), team_id, int(p.get("hold_gate") or 0),
+                        p["fuel_preset"], p["num_predict"], p["tools_json"], now,
                     ),
                 )
                 conn.commit()
@@ -4870,14 +5247,15 @@ class MemportHandler(BaseHTTPRequestHandler):
                     """
                     INSERT OR REPLACE INTO hangar
                       (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
-                       fuel_preset, num_predict, tools_json, description, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       fuel_preset, num_predict, tools_json, description, created_at, hold_gate, auto_claim)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         b["bay_id"], b["label"], b["role"], b.get("capabilities", "general"), b["cart_id"],
                         b.get("model", DEFAULT_MODEL), classify_aircraft(b.get("model", DEFAULT_MODEL))["badge"],
                         b.get("fuel_preset", "standard"), int(b.get("num_predict") or 1536),
                         b.get("tools_json") or "[]", f"Parked from Bay {b['slot']} (cart {b['cart_id']} preserved).", now,
+                        int(b.get("hold_gate") or 0), int(b.get("auto_claim") or 0),
                     ),
                 )
                 conn.execute("DELETE FROM bays WHERE bay_id = ?", (bay_id,))
@@ -5223,6 +5601,36 @@ class MemportHandler(BaseHTTPRequestHandler):
                 sender_kind="system",
             )
             self._send_json({"ok": True, "team_id": tid, "status": "IDLE", "released_by": principal})
+            return
+
+        # POST /api/team/<team_id>/park — Park an entire idle Team into the Team Hangar (frees all its tarmac bays!)
+        m_tpark = re.match(r"^/api/team/([^/]+)/park$", path)
+        if m_tpark:
+            tid = urllib.parse.unquote(m_tpark.group(1))
+            with _DB_LOCK, get_db() as conn:
+                ok_p, msg_p, info_p = _park_team_in_conn(conn, tid, now)
+                if not ok_p:
+                    self._send_json({"error": msg_p}, 409)
+                    return
+                conn.commit()
+            post_chat_message("tower-lounge", "Flight Control", msg_p, sender_kind="system")
+            self._send_json({"ok": True, "message": msg_p, **info_p})
+            return
+
+        # POST /api/team/<team_id>/rollout — Roll a parked Team onto the tarmac (with optional atomic swap_out_team_ids!)
+        m_troll = re.match(r"^/api/team/([^/]+)/rollout$", path)
+        if m_troll:
+            tid = urllib.parse.unquote(m_troll.group(1))
+            swap_ids = body.get("swap_out_team_ids") if isinstance(body.get("swap_out_team_ids"), list) else []
+            installed_models = list_ollama_models()
+            with _DB_LOCK, get_db() as conn:
+                ok_r, msg_r, info_r = _rollout_team_in_conn(conn, tid, swap_ids, installed_models, now)
+                if not ok_r:
+                    self._send_json({"error": msg_r, **info_r}, 409)
+                    return
+                conn.commit()
+            post_chat_message("tower-lounge", "Flight Control", msg_r, sender_kind="system")
+            self._send_json({"ok": True, "message": msg_r, **info_r})
             return
 
         # POST /api/team/<team_id>/stop — abort active cycle cleanly & release lock

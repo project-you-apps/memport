@@ -1357,21 +1357,22 @@
     </div>
   </div>
 
-  <!-- THE HANGAR (PILOT ROSTER) & TEAM BUILDER MODAL -->
+  <!-- THE HANGAR (TEAM HANGAR, PILOT ROSTER, TEAM BUILDER & BLUEPRINTS) MODAL -->
   <div id="hangarModalBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
-    <div class="modal-card" style="width:min(700px,96vw);border-color:var(--cyan);box-shadow:0 18px 48px rgba(0,0,0,.7),0 0 24px rgba(56,189,248,.2)">
+    <div class="modal-card" style="width:min(740px,96vw);border-color:var(--cyan);box-shadow:0 18px 48px rgba(0,0,0,.7),0 0 24px rgba(56,189,248,.2)">
       <div class="modal-hdr" style="color:#e0f2fe">
-        <span>🏠 The Hangar (Pilot Roster) &amp; Team Builder</span>
-        <div style="display:flex;gap:6px">
-          <button id="hangarTabPilots" class="btn-xs btn-primary">✈ Hangar Pilots</button>
-          <button id="hangarTabTeams" class="btn-xs">🧩 Team Builder</button>
+        <span>🏠 Hangar &amp; Teams</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button id="hangarTabTeamHangar" class="btn-xs btn-primary" title="Park idle teams into the Hangar, roll waiting teams out, or atomically swap teams">🏠 Team Hangar</button>
           <button id="hangarTabBlueprints" class="btn-xs" title="Safety-first 1-click Team + Resource starter templates">📋 Blueprints</button>
+          <button id="hangarTabTeams" class="btn-xs">🧩 Team Builder</button>
+          <button id="hangarTabPilots" class="btn-xs">✈ Solo Pilots</button>
           <button id="hangarModalCloseBtn" class="btn-xs">✕ Close</button>
         </div>
       </div>
       <div id="hangarModalBody" class="modal-body"></div>
       <div class="modal-ftr">
-        <span style="font-size:11px;color:var(--muted);margin-right:auto">Hangar stores unlimited saved aircraft; 10 active bays live on the tarmac.</span>
+        <span style="font-size:11px;color:var(--muted);margin-right:auto">Store unlimited waiting teams &amp; pilots in the Hangar; swap up to 10 active bays onto the tarmac.</span>
         <button id="hangarModalDoneBtn" class="btn-xs btn-primary">Done</button>
       </div>
     </div>
@@ -2267,39 +2268,185 @@
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // v0.5 THE HANGAR (UNLIMITED PILOT ROSTER) & TEAM BUILDER MODAL
+    // v0.6.5 TEAM HANGARS (PARK / ROLL OUT / ATOMIC SWAP), BLUEPRINTS & PILOT ROSTER MODAL
     // ─────────────────────────────────────────────────────────────────────────
     async function openHangarModal(subTab = null) {
       if (subTab) state.hangarSubTab = subTab;
-      $('hangarTabPilots').classList.toggle('btn-primary', state.hangarSubTab === 'pilots');
-      $('hangarTabTeams').classList.toggle('btn-primary', state.hangarSubTab === 'teams');
+      if (!state.hangarSubTab) state.hangarSubTab = 'team-hangar';
+      $('hangarTabTeamHangar').classList.toggle('btn-primary', state.hangarSubTab === 'team-hangar');
       $('hangarTabBlueprints').classList.toggle('btn-primary', state.hangarSubTab === 'blueprints');
+      $('hangarTabTeams').classList.toggle('btn-primary', state.hangarSubTab === 'teams');
+      $('hangarTabPilots').classList.toggle('btn-primary', state.hangarSubTab === 'pilots');
       const teams = state.data?.teams || [];
       const bays = state.data?.bays || [];
       const activeBayIds = new Set(bays.map(b => b.bay_id));
+      const tarmacMax = state.data?.tarmac_max ?? 10;
+      const tarmacUsed = state.data?.tarmac_used ?? bays.filter(b => b.is_local_pilot || b.team_id).length;
+      const tarmacFree = state.data?.tarmac_free ?? Math.max(0, tarmacMax - tarmacUsed);
+      const activeTeams = teams.filter(t => !t.parked);
+      const parkedTeams = teams.filter(t => t.parked);
+      const swappableTeams = activeTeams.filter(t => t.can_park);
 
-      if (state.hangarSubTab === 'blueprints') {
-        const bps = state.data?.blueprints || [];
-        const existingTeamIds = new Set(teams.map(t => t.team_id));
+      if (state.hangarSubTab === 'team-hangar') {
+        const capColor = tarmacFree === 0 ? 'var(--red)' : (tarmacFree <= 2 ? 'var(--amber)' : 'var(--green)');
+        const parkedHtml = parkedTeams.map(t => {
+          const needed = (t.stage_order || []).filter(pid => !activeBayIds.has(pid)).length || t.crew_size || 0;
+          const fitsNow = needed <= tarmacFree;
+          const swapPicker = (!fitsNow && swappableTeams.length) ? `
+            <div style="margin-top:7px;padding:7px 8px;border-radius:6px;border:1px dashed rgba(251,191,36,.45);background:rgba(15,23,42,.75)">
+              <div style="font-size:10.5px;color:var(--amber);margin-bottom:5px">
+                <b>⇄ Atomic Swap Picker:</b> Check idle tarmac team(s) to park in Hangar to make room for <b>${needed} bay${needed === 1 ? '' : 's'}</b>:
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
+                ${swappableTeams.map(st => `
+                  <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:2px 7px;border:1px solid var(--border);border-radius:6px;background:#0c1322;cursor:pointer">
+                    <input type="checkbox" data-swap-for="${esc(t.team_id)}" data-swap-tid="${esc(st.team_id)}" data-swap-size="${st.active_members || st.crew_size || 0}" />
+                    ${esc(st.label)} <span style="color:var(--cyan);font-family:var(--mono)">(${st.active_members || st.crew_size || 0}b)</span>
+                  </label>
+                `).join('')}
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <span data-swap-status="${esc(t.team_id)}" style="font-family:var(--mono);font-size:10.5px;color:var(--amber)">Available: ${tarmacFree}/${needed} bays — check team(s) above</span>
+                <button class="btn-xs btn-takeoff" style="margin-left:auto" data-trollout="${esc(t.team_id)}" data-needed="${needed}" disabled>⇄ Swap onto Tarmac</button>
+              </div>
+            </div>
+          ` : (!fitsNow ? `<div style="font-size:11px;color:var(--amber);margin-top:5px">Needs ${needed} free bay(s), only ${tarmacFree} free — finish or Ack &amp; Release an active team first.</div>` : '');
+
+          return `
+            <div class="card-item" style="margin-bottom:8px;padding:9px 11px;border-color:${fitsNow ? 'rgba(52,211,153,.35)' : 'rgba(251,191,36,.35)'}">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <b>🏠 ${esc(t.label)}</b>
+                <span class="tag">${t.crew_size || (t.stage_order || []).length} bays</span>
+                ${t.shared_cart_id ? `<span class="tag" style="color:#e9d5ff">📋 ${esc(t.shared_cart_id)}</span>` : ''}
+                <span class="tag" style="color:${fitsNow ? 'var(--green)' : 'var(--amber)'};border-color:${fitsNow ? 'rgba(52,211,153,.45)' : 'rgba(251,191,36,.45)'}">
+                  ${fitsNow ? `✓ Fits now (${tarmacFree}/${tarmacMax} free)` : `Needs ${needed}b · only ${tarmacFree} free`}
+                </span>
+                ${fitsNow ? `<button class="btn-xs btn-takeoff" style="margin-left:auto" data-trollout="${esc(t.team_id)}" data-needed="${needed}">🛫 Roll Out</button>` : ''}
+              </div>
+              <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:4px">
+                Crew: ${esc((t.stage_order || []).join(' → ')) || '(empty)'}
+              </div>
+              ${swapPicker}
+            </div>
+          `;
+        }).join('') || `<div class="empty" style="padding:12px">No teams parked in the Hangar yet. Click <b>🏠 Park Team</b> on any idle tarmac team below (or on the Flight Deck) to store it here with all carts &amp; rules intact!</div>`;
+
+        const activeHtml = activeTeams.map(t => {
+          const blockedReason = !t.can_park
+            ? (t.locked_by ? `Task-locked by ${t.locked_by} — click ✓ Ack & Release first` : (t.status === 'RUNNING' || t.status === 'HOLDING' ? `Status is ${t.status}` : 'No active bays on tarmac'))
+            : 'Park entire team into the Team Hangar (preserves all carts, models, Hold-at-Gate flags & resources)';
+          return `
+            <div class="card-item" style="margin-bottom:7px;padding:8px 10px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <b>✈ ${esc(t.label)}</b>
+                <span class="tag">${t.active_members || 0} active bay${t.active_members === 1 ? '' : 's'}</span>
+                <span class="tag">${esc(t.status)}</span>
+                ${t.locked_by ? `<span class="tag" style="color:var(--amber)">🔒 ${esc(t.locked_by)}</span>` : ''}
+                <button class="btn-xs" style="margin-left:auto" data-tpark-modal="${esc(t.team_id)}" ${t.can_park ? '' : 'disabled'} title="${esc(blockedReason)}">🏠 Park in Hangar</button>
+              </div>
+              <div style="font-family:var(--mono);font-size:10.5px;color:var(--muted);margin-top:3px">
+                Crew: ${esc((t.stage_order || []).join(' → ')) || '(no bays)'}
+              </div>
+            </div>
+          `;
+        }).join('') || `<div class="empty" style="padding:10px">Tarmac is completely open (${tarmacMax}/${tarmacMax} bays free) — roll out a parked team above or deploy a Blueprint!</div>`;
+
         $('hangarModalBody').innerHTML = `
-          <div style="font-size:11.5px;color:var(--muted);margin-bottom:9px">
-            <b>Safety-First Mission Blueprints:</b> 1-click Team + Scoped Resource starter packs. External-action stages always default to <b>🚦 Hold at Gate ARMED</b> and sensitive notes lock as <b>🔒 USER ONLY</b>.
+          <div style="display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:rgba(13,20,34,.85);margin-bottom:10px;flex-wrap:wrap">
+            <span style="font-size:12px;font-weight:700;color:#e0f2fe">Tarmac Capacity:</span>
+            <span style="font-family:var(--mono);font-size:12px;color:${capColor}"><b>${tarmacUsed}/${tarmacMax}</b> bays occupied · <b>${tarmacFree}</b> free</span>
+            <span style="font-size:11px;color:var(--muted);margin-left:auto">Parked teams keep 100% of carts, prompts, tools, feeds &amp; Hold-at-Gate flags.</span>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:var(--cyan);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">🛫 Waiting in Team Hangar (${parkedTeams.length})</div>
+          <div style="margin-bottom:12px">${parkedHtml}</div>
+          <div style="font-size:11px;font-weight:700;color:var(--green);text-transform:uppercase;letter-spacing:.06em;margin-bottom:6px">✈ Active Teams on Tarmac (${activeTeams.length})</div>
+          <div>${activeHtml}</div>
+        `;
+
+        // Live swap-fit math as checkboxes toggle
+        $('hangarModalBody').querySelectorAll('input[data-swap-for]').forEach(cb => {
+          cb.onchange = () => {
+            const tid = cb.dataset.swapFor;
+            const cbs = [...$('hangarModalBody').querySelectorAll(`input[data-swap-for="${tid}"]:checked`)];
+            const freed = cbs.reduce((s, el) => s + Number(el.dataset.swapSize || 0), 0);
+            const btn = $('hangarModalBody').querySelector(`button[data-trollout="${tid}"]`);
+            const stEl = $('hangarModalBody').querySelector(`[data-swap-status="${tid}"]`);
+            const needed = Number(btn?.dataset.needed || 0);
+            const avail = tarmacFree + freed;
+            const fits = avail >= needed;
+            if (btn) btn.disabled = !fits;
+            if (stEl) {
+              stEl.style.color = fits ? 'var(--green)' : 'var(--amber)';
+              stEl.textContent = fits
+                ? `✓ Freed +${freed} → ${avail}/${tarmacMax} free (needs ${needed}) — Ready to Swap!`
+                : `Freed +${freed} → ${avail}/${needed} bays — select ${needed - avail} more bay(s)`;
+            }
+          };
+        });
+
+        $('hangarModalBody').querySelectorAll('button[data-trollout]').forEach(btn => {
+          btn.onclick = async () => {
+            const tid = btn.dataset.trollout;
+            const swapIds = [...$('hangarModalBody').querySelectorAll(`input[data-swap-for="${tid}"]:checked`)].map(el => el.dataset.swapTid);
+            btn.disabled = true;
+            btn.textContent = swapIds.length ? 'Swapping…' : 'Rolling out…';
+            await rolloutTeamFromHangar(tid, swapIds);
+            await openHangarModal('team-hangar');
+          };
+        });
+        $('hangarModalBody').querySelectorAll('button[data-tpark-modal]').forEach(btn => {
+          btn.onclick = async () => {
+            btn.disabled = true;
+            btn.textContent = 'Parking…';
+            await parkTeamToHangar(btn.dataset.tparkModal);
+            await openHangarModal('team-hangar');
+          };
+        });
+      } else if (state.hangarSubTab === 'blueprints') {
+        const bps = state.data?.blueprints || [];
+        const existingTeamMap = Object.fromEntries(teams.map(t => [t.team_id, t]));
+        $('hangarModalBody').innerHTML = `
+          <div style="display:flex;align-items:center;gap:8px;font-size:11.5px;color:var(--muted);margin-bottom:9px;flex-wrap:wrap">
+            <span><b>Safety-First Mission Blueprints (${bps.length}):</b> 1-click Team + Scoped Resource starter packs.</span>
+            <span class="tag" style="margin-left:auto;color:${tarmacFree >= 3 ? 'var(--green)' : 'var(--amber)'}">Tarmac: ${tarmacUsed}/${tarmacMax} used · ${tarmacFree} free</span>
           </div>
           ${bps.map(bp => {
-            const isDeployed = existingTeamIds.has(bp.team_id);
+            const existing = existingTeamMap[bp.team_id];
+            const isDeployed = Boolean(existing && !existing.parked);
+            const isParked = Boolean(existing && existing.parked);
+            const needed = (bp.pilots || []).filter(p => !activeBayIds.has(p.bay_id)).length;
+            const fitsNow = needed <= tarmacFree;
+            const singleSwapOpts = swappableTeams.filter(st => st.team_id !== bp.team_id && (tarmacFree + (st.active_members || st.crew_size || 0)) >= needed);
             const pilotsHtml = (bp.pilots || []).map(p =>
               `<span class="tag" style="${p.hold_gate ? 'border-color:rgba(251,191,36,.6);color:var(--amber)' : ''}">${esc(p.bay_id)} (${esc(p.model)})${p.hold_gate ? ' 🚦Gate' : ''}</span>`
             ).join(' ');
             const resHtml = (bp.resources || []).map(r =>
               `<span class="tag" style="${r.scope_type === 'user' ? 'border-color:rgba(248,113,113,.5);color:var(--red)' : 'border-color:rgba(56,189,248,.4);color:var(--cyan)'}">${r.scope_type === 'user' ? '🔒 USER ONLY' : '✈ TEAM'}: ${esc(r.label)}</span>`
             ).join(' ');
+            let actionHtml = '';
+            if (fitsNow) {
+              actionHtml = `<button class="btn-xs btn-takeoff" style="margin-left:auto" data-bpdeploy="${esc(bp.blueprint_id)}">${isDeployed ? '↻ Re-sync Blueprint' : (isParked ? '🛫 Roll Out Blueprint' : '▸ Deploy Blueprint')}</button>`;
+            } else if (singleSwapOpts.length) {
+              actionHtml = `
+                <span style="margin-left:auto;display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap">
+                  <select data-bpswap="${esc(bp.blueprint_id)}" style="font-size:10.5px;padding:2px 5px">
+                    ${singleSwapOpts.map(st => `<option value="${esc(st.team_id)}">Swap out: ${esc(st.label)} (${st.active_members || st.crew_size}b)</option>`).join('')}
+                  </select>
+                  <button class="btn-xs btn-takeoff" data-bpdeploy="${esc(bp.blueprint_id)}">⇄ Swap &amp; Deploy</button>
+                </span>
+              `;
+            } else {
+              actionHtml = `<button class="btn-xs" style="margin-left:auto;color:var(--amber)" data-goto-th="1" title="Open Team Hangar to park idle teams and free ${needed} bay(s)">Needs ${needed}b · Open Team Hangar</button>`;
+            }
             return `
               <div class="card-item" style="margin-bottom:8px;padding:10px 11px">
                 <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
                   <b style="font-size:13px">${esc(bp.icon || '✈')} ${esc(bp.label)}</b>
+                  <span class="tag">${(bp.pilots || []).length} bays</span>
                   <span class="tag">mode:${esc(bp.mode)}</span>
                   ${bp.shared_cart_id ? `<span class="tag" style="color:#e9d5ff">📋 ${esc(bp.shared_cart_id)}</span>` : ''}
-                  <button class="btn-xs btn-takeoff" style="margin-left:auto" data-bpdeploy="${esc(bp.blueprint_id)}">${isDeployed ? '↻ Re-sync Blueprint' : '▸ Deploy Blueprint'}</button>
+                  ${isParked ? `<span class="tag" style="color:var(--cyan)">🏠 In Hangar</span>` : ''}
+                  ${actionHtml}
                 </div>
                 <div style="font-size:11.5px;color:#cbd5e1;margin:5px 0">${esc(bp.description)}</div>
                 <div style="font-size:11px;color:var(--amber);margin-bottom:6px">🛡 ${esc(bp.safety_note)}</div>
@@ -2309,11 +2456,21 @@
             `;
           }).join('')}
         `;
+        $('hangarModalBody').querySelectorAll('[data-goto-th]').forEach(btn => {
+          btn.onclick = () => openHangarModal('team-hangar');
+        });
         $('hangarModalBody').querySelectorAll('[data-bpdeploy]').forEach(btn => {
           btn.onclick = async () => {
+            const bpid = btn.dataset.bpdeploy;
+            const sel = $('hangarModalBody').querySelector(`select[data-bpswap="${bpid}"]`);
+            const swapIds = sel && sel.value ? [sel.value] : [];
             btn.disabled = true;
-            btn.textContent = 'Deploying…';
-            const r = await api(`/api/blueprints/${encodeURIComponent(btn.dataset.bpdeploy)}/deploy`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+            btn.textContent = swapIds.length ? 'Swapping & Deploying…' : 'Deploying…';
+            const r = await api(`/api/blueprints/${encodeURIComponent(bpid)}/deploy`, {
+              method: 'POST',
+              headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({ swap_out_team_ids: swapIds }),
+            });
             toast(r.ok ? r.message : (r.error || 'Deploy failed'));
             await refreshState(true);
             await openHangarModal('blueprints');
@@ -2405,10 +2562,10 @@
         // TEAM BUILDER TAB
         const teamCards = teams.map(t => `
           <div class="card-item" style="margin-bottom:7px;padding:8px 10px">
-            <div style="display:flex;align-items:center;gap:6px">
-              <b>✈ ${esc(t.label)}</b>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <b>${t.parked ? '🏠' : '✈'} ${esc(t.label)}</b>
               <span class="tag">${esc(t.team_id)}</span>
-              <span class="tag">mode:${esc(t.mode)}</span>
+              ${t.parked ? `<span class="tag" style="color:var(--cyan)">PARKED (${t.crew_size || (t.stage_order||[]).length}b)</span>` : `<span class="tag">mode:${esc(t.mode)}</span>`}
               <span class="tag">hops:${t.max_followups}</span>
               <button class="btn-xs" style="margin-left:auto" data-expteam="${esc(t.team_id)}" title="Copy this team's complete configuration + resources as a shareable Blueprint JSON">📋 Export JSON</button>
               ${t.team_id !== 'ai-newsroom' ? `<button class="btn-xs btn-danger" data-delteam="${esc(t.team_id)}">✕ Delete</button>` : `<span class="tag" style="color:var(--cyan)">core team</span>`}
@@ -2490,6 +2647,36 @@
         await refreshState();
       } else {
         toast(r.error || 'Could not park bay');
+      }
+    }
+
+    async function parkTeamToHangar(teamId) {
+      const r = await api(`/api/team/${encodeURIComponent(teamId)}/park`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+      if (r.ok) {
+        for (const bid of (r.parked_bays || [])) delete state.floatingBays[bid];
+        saveFloatingPrefs();
+        toast(r.message || `Parked team ${teamId} in Team Hangar`);
+        await refreshState(true);
+      } else {
+        toast(r.error || 'Could not park team');
+      }
+    }
+
+    async function rolloutTeamFromHangar(teamId, swapOutIds = []) {
+      const r = await api(`/api/team/${encodeURIComponent(teamId)}/rollout`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ swap_out_team_ids: swapOutIds }),
+      });
+      if (r.ok) {
+        for (const sw of (r.swapped_out || [])) {
+          for (const bid of (sw.parked_bays || [])) delete state.floatingBays[bid];
+        }
+        saveFloatingPrefs();
+        toast(r.message || `Rolled out ${teamId} onto tarmac`);
+        await refreshState(true);
+      } else {
+        toast(r.error || 'Could not roll out team');
       }
     }
 
@@ -3017,8 +3204,11 @@
       }
 
       const inFlight = bays.filter(b => b.status === 'IN_FLIGHT' || b.is_flying).length;
-      $('flightCountPill').textContent = `${bays.length}/10 bays · ${inFlight} in flight`;
-      $('baysSummary').textContent = `(${bays.length}/10 worker slots)`;
+      const tarmacMax = state.data?.tarmac_max ?? 10;
+      const tarmacUsed = state.data?.tarmac_used ?? bays.length;
+      const tarmacFree = state.data?.tarmac_free ?? Math.max(0, tarmacMax - tarmacUsed);
+      $('flightCountPill').textContent = `${tarmacUsed}/${tarmacMax} bays · ${inFlight} in flight`;
+      $('baysSummary').textContent = `(${tarmacUsed}/${tarmacMax} tarmac · ${tarmacFree} free)`;
 
       const gp = $('gpuPill');
       if (state.data?.gpu_busy) {
@@ -3029,10 +3219,12 @@
         gp.className = 'pill ok';
       }
 
-      // Group worker bays by Team
+      // Group worker bays by Active Team (parked teams live cleanly in the Team Hangar!)
       let listHtml = '';
       const placed = new Set();
-      for (const t of teams) {
+      const activeTeams = teams.filter(t => !t.parked);
+      const parkedTeams = teams.filter(t => t.parked);
+      for (const t of activeTeams) {
         const members = bays.filter(b => b.team_id === t.team_id);
         members.forEach(m => placed.add(m.bay_id));
         const running = t.status === 'RUNNING';
@@ -3043,6 +3235,9 @@
         const lockPill = t.locked_by
           ? `<span class="tag" style="color:${completed ? 'var(--green)' : 'var(--amber)'};border-color:${completed ? 'rgba(52,211,153,.55)' : 'rgba(251,191,36,.45)'}" title="Task-locked by ${esc(t.locked_by)} until acknowledged &amp; released">🔒 ${esc(t.locked_by)}</span>`
           : '';
+        const parkTitle = t.can_park
+          ? 'Park this entire team in the Team Hangar to free its tarmac bays (carts, models, feeds & Hold-at-Gate flags preserved)'
+          : (t.locked_by ? `Click ✓ Ack & Release before parking (${t.locked_by})` : 'Cannot park while team is active or has no bays');
         listHtml += `
           <div class="team-box ${teamCls}">
             <div class="team-hdr">
@@ -3067,6 +3262,7 @@
               <button class="btn-xs" data-tfeeds="${esc(t.team_id)}" title="Manage this team's live RSS/Atom news feeds">📰 Feeds (${t.enabled_feeds_count ?? 0})</button>
               <button class="btn-xs" data-tshared="${esc(t.team_id)}" style="${t.shared_cart_id ? 'border-color:rgba(167,139,250,.55);color:#e9d5ff' : ''}" title="${t.shared_cart_id ? `Shared Team Blackboard Cart (${esc(t.shared_cart_id)}) — click to inspect or Shift-click to disable` : `Enable optional Shared Team Blackboard Cart (team-${esc(t.team_id)}) alongside private per-role carts`}">${t.shared_cart_id ? `📋 ${esc(t.shared_cart_id)} (${t.shared_cart_exists ? `${t.shared_cart_patterns}p` : 'new'})` : '+ Shared Cart'}</button>
               <a href="/feeds/${encodeURIComponent(t.team_id)}.xml" target="_blank" style="text-decoration:none" title="Live RSS 2.0 broadcast feed"><button type="button" class="btn-xs">📡 RSS</button></a>
+              ${(!running && !holding) ? `<button class="btn-xs" data-tpark="${esc(t.team_id)}" ${t.can_park ? '' : 'disabled'} title="${esc(parkTitle)}">🏠 Park Team</button>` : ''}
               ${lockPill}
               ${t.open_broadcasts > 0 ? `<span class="cue-dot" title="Active team broadcast cue(s) visible to all team members">📢 ${t.open_broadcasts}</span>` : ''}
               <span class="status-badge sb-${t.status === 'RUNNING' ? 'IN_FLIGHT' : (t.status === 'HOLDING' ? 'HOLDING' : (t.status === 'COMPLETED' ? 'LANDED' : 'READY'))}" style="margin-left:auto">${teamPulse}${esc(t.status)}</span>
@@ -3075,6 +3271,16 @@
               <input type="text" data-tbrief="${esc(t.team_id)}" value="${esc(state.teamBriefs[t.team_id] || '')}" placeholder="Optional team brief (or click Launch Team directly)…" style="width:100%;font-size:11.5px;padding:4px 7px" />
             </div>
             ${members.map(renderBayCardHtml).join('')}
+          </div>
+        `;
+      }
+
+      if (parkedTeams.length) {
+        listHtml += `
+          <div data-open-team-hangar="1" style="margin:6px 0 8px;padding:7px 9px;border-radius:8px;border:1px dashed rgba(56,189,248,.45);background:rgba(13,20,34,.75);cursor:pointer;display:flex;align-items:center;gap:6px;flex-wrap:wrap" title="Click to open Team Hangar and roll out or swap waiting teams">
+            <span style="font-size:11px;font-weight:700;color:var(--cyan)">🏠 Team Hangar (${parkedTeams.length} parked)</span>
+            <span style="font-family:var(--mono);font-size:10px;color:var(--muted)">${parkedTeams.map(pt => `${esc(pt.label)} (${pt.crew_size || (pt.stage_order||[]).length}b)`).join(' · ')}</span>
+            <span style="margin-left:auto;font-size:10.5px;color:var(--cyan)">Roll Out / Swap →</span>
           </div>
         `;
       }
@@ -3150,6 +3356,12 @@
       });
       document.querySelectorAll('button[data-tshared]').forEach(btn => {
         btn.onclick = (e) => handleSharedCartClick(btn.dataset.tshared, e.shiftKey);
+      });
+      document.querySelectorAll('button[data-tpark]').forEach(btn => {
+        btn.onclick = () => parkTeamToHangar(btn.dataset.tpark);
+      });
+      document.querySelectorAll('[data-open-team-hangar]').forEach(el => {
+        el.onclick = () => openHangarModal('team-hangar');
       });
       document.querySelectorAll('[data-open-cues]').forEach(el => {
         el.onclick = (e) => { e.stopPropagation(); openCueModal(el.dataset.openCues); };
@@ -3761,10 +3973,11 @@
       toast(`Ready to revise ${fname} — type your editorial note & click Transmit!`);
     };
 
-    $('hangarBtn').onclick = () => openHangarModal('pilots');
-    $('hangarTabPilots').onclick = () => openHangarModal('pilots');
-    $('hangarTabTeams').onclick = () => openHangarModal('teams');
+    $('hangarBtn').onclick = () => openHangarModal('team-hangar');
+    $('hangarTabTeamHangar').onclick = () => openHangarModal('team-hangar');
     $('hangarTabBlueprints').onclick = () => openHangarModal('blueprints');
+    $('hangarTabTeams').onclick = () => openHangarModal('teams');
+    $('hangarTabPilots').onclick = () => openHangarModal('pilots');
     $('hangarModalCloseBtn').onclick = () => $('hangarModalBackdrop').classList.remove('open');
     $('hangarModalDoneBtn').onclick = () => $('hangarModalBackdrop').classList.remove('open');
     $('hangarModalBackdrop').onclick = (e) => { if (e.target === $('hangarModalBackdrop')) $('hangarModalBackdrop').classList.remove('open'); };
