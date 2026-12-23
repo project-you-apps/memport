@@ -632,6 +632,7 @@ def classify_aircraft(model: str) -> dict[str, str]:
 
 _DB_LOCK = threading.RLock()
 _GLOBAL_HOLD = threading.Event()
+_CANCELLED_TICKETS: set[int] = set()
 
 
 def resolve_fuel_tokens(fuel_preset: str | None = None, num_predict: int | None = None) -> tuple[str, int]:
@@ -3474,6 +3475,14 @@ def _execute_bay_flight(
         if not response_text:
             raise RuntimeError(f"{model} returned empty response (done_reason={meta.get('done_reason')})")
 
+        # If this Job Ticket was killed or reopened mid-flight from its card, discard output cleanly!
+        if ticket_id is not None and ticket_id in _CANCELLED_TICKETS:
+            _CANCELLED_TICKETS.discard(ticket_id)
+            clear_flight_progress(bay_id)
+            update_bay_fields(bay_id, status="LANDED", ticker=f"Ticket #{ticket_id} cancelled/reopened mid-flight by ATC")
+            append_flight_log(bay_id, "TICKET_KILLED", f"Ticket #{ticket_id} was killed or reassigned mid-flight — discarded output without imprinting.", level="WARN")
+            return
+
         thought_snip = (thinking_text[:320] + "...") if len(thinking_text) > 320 else thinking_text
         update_bay_fields(
             bay_id,
@@ -3620,7 +3629,7 @@ def _execute_bay_flight(
                     conn.execute("UPDATE comms SET status = 'resolved', updated_at = ? WHERE id = ?", (now, c["id"]))
             if ticket:
                 conn.execute(
-                    "UPDATE tickets SET status = 'done', result_ref = ?, summary = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE tickets SET status = 'done', result_ref = ?, summary = ?, updated_at = ? WHERE id = ? AND status = 'claimed'",
                     (result_ref, deliverable[:240], now, ticket["id"]),
                 )
             # Post a summary reply to Comms Bus so Managing Editor sees the landing
@@ -5046,7 +5055,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.7.1",
+        "version": "0.7.2",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -5260,7 +5269,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.1", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/cloudflare/status":
@@ -6561,16 +6570,134 @@ class MemportHandler(BaseHTTPRequestHandler):
                 return
             with _DB_LOCK, get_db() as conn:
                 cur = conn.execute(
-                    "UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'open'",
+                    "UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'paused')",
                     (bay_id, now, tid),
                 )
                 conn.commit()
                 if cur.rowcount == 0:
                     self._send_json({"ok": False, "error": "Ticket already claimed or not found"}, 409)
                     return
+            _CANCELLED_TICKETS.discard(tid)
             append_flight_log(bay_id, "TICKET_CLAIM", f"Claimed Job Ticket #{tid}")
             launched, launch_msg = (launch_bay_flight(bay_id, ticket_id=tid) if auto_launch else (False, ""))
             self._send_json({"ok": True, "id": tid, "claimed_by": bay_id, "launched": launched, "message": launch_msg})
+            return
+
+        # POST /api/tickets/<id>/pause — Pause or Resume a Job Ticket directly from its card
+        m_tpause = re.match(r"^/api/tickets/(\d+)/pause$", path)
+        if m_tpause:
+            tid = int(m_tpause.group(1))
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Ticket #{tid} not found"}, 404)
+                    return
+                t = dict(trow)
+                want_pause = bool(body["paused"]) if "paused" in body else (t["status"] != "paused")
+                claimed_by = (t.get("claimed_by") or "").strip()
+                if want_pause:
+                    conn.execute(
+                        "UPDATE tickets SET status = 'paused', updated_at = ? WHERE id = ?",
+                        (now, tid),
+                    )
+                    if claimed_by and not _is_tower_bay(claimed_by):
+                        conn.execute(
+                            "UPDATE bays SET hold_gate = 1, ticker = ?, updated_at = ? WHERE bay_id = ?",
+                            (f"Paused on Ticket #{tid} — holding at gate", now, claimed_by),
+                        )
+                    conn.commit()
+                    if claimed_by:
+                        append_flight_log(claimed_by, "TICKET_PAUSE", f"Ticket #{tid} paused from Job Board (Hold at Gate armed).", level="WARN")
+                    self._send_json({"ok": True, "id": tid, "status": "paused", "message": f"⏸ Ticket #{tid} paused" + (f" ({claimed_by} held at gate)" if claimed_by else "")})
+                else:
+                    next_st = "claimed" if claimed_by else "open"
+                    conn.execute(
+                        "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?",
+                        (next_st, now, tid),
+                    )
+                    if claimed_by and not _is_tower_bay(claimed_by):
+                        conn.execute("UPDATE bays SET hold_gate = 0, updated_at = ? WHERE bay_id = ?", (now, claimed_by))
+                    conn.commit()
+                    relaunched = False
+                    if claimed_by and bool(body.get("relaunch", True)):
+                        _CANCELLED_TICKETS.discard(tid)
+                        relaunched, _ = launch_bay_flight(claimed_by, ticket_id=tid)
+                    self._send_json({"ok": True, "id": tid, "status": next_st, "relaunched": relaunched, "message": f"▶ Ticket #{tid} resumed ({next_st})"})
+            return
+
+        # POST /api/tickets/<id>/update — Modify a Job Ticket (and optionally steer the assigned bay mid-flight!)
+        m_tupd = re.match(r"^/api/tickets/(\d+)/update$", path)
+        if m_tupd:
+            tid = int(m_tupd.group(1))
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Ticket #{tid} not found"}, 404)
+                    return
+                t = dict(trow)
+                new_title = str(body.get("title", t["title"])).strip() or t["title"]
+                new_body = str(body.get("body", t["body"])).strip() or new_title
+                new_cap = str(body.get("capability", t["capability"])).strip().lower() or t["capability"]
+                new_cond = str(body.get("condition", t["condition"])).strip().lower()
+                if new_cond not in VALID_CONDITIONS:
+                    new_cond = t["condition"]
+                conn.execute(
+                    "UPDATE tickets SET title = ?, body = ?, capability = ?, condition = ?, updated_at = ? WHERE id = ?",
+                    (new_title, new_body, new_cap, new_cond, now, tid),
+                )
+                claimed_by = (t.get("claimed_by") or "").strip()
+                steered = False
+                if claimed_by and t["status"] in ("claimed", "paused") and bool(body.get("steer_live", True)):
+                    conn.execute(
+                        """
+                        INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at)
+                        VALUES ('managing-editor', ?, 'order', 'red', ?, ?, 'open', ?, ?)
+                        """,
+                        (claimed_by, f"[TICKET #{tid} MODIFIED] {new_title} — {new_body}", f"ticket:#{tid}", now, now),
+                    )
+                    steered = True
+                conn.commit()
+            if claimed_by:
+                append_flight_log(claimed_by, "TICKET_UPDATE", f"Ticket #{tid} modified by ATC" + (" (+ live steering cue sent)" if steered else ""))
+            self._send_json({"ok": True, "id": tid, "steered": steered, "message": f"✏️ Updated Ticket #{tid}" + (f" & sent steering cue to {claimed_by}" if steered else "")})
+            return
+
+        # POST /api/tickets/<id>/cancel — Kill a Job Ticket (or reopen=true to unassign & reassign to another bay!)
+        m_tcancel = re.match(r"^/api/tickets/(\d+)/cancel$", path)
+        if m_tcancel:
+            tid = int(m_tcancel.group(1))
+            reopen = bool(body.get("reopen", False))
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Ticket #{tid} not found"}, 404)
+                    return
+                t = dict(trow)
+                claimed_by = (t.get("claimed_by") or "").strip()
+                if claimed_by:
+                    _CANCELLED_TICKETS.add(tid)
+                if reopen:
+                    conn.execute(
+                        "UPDATE tickets SET status = 'open', claimed_by = '', summary = '', result_ref = '', updated_at = ? WHERE id = ?",
+                        (now, tid),
+                    )
+                    msg = f"↺ Reopened Ticket #{tid} — ready to assign to another pilot!"
+                else:
+                    conn.execute(
+                        "UPDATE tickets SET status = 'cancelled', summary = 'Cancelled from Job Board by ATC', updated_at = ? WHERE id = ?",
+                        (now, tid),
+                    )
+                    msg = f"✕ Killed Ticket #{tid}" + (f" (detached {claimed_by})" if claimed_by else "")
+                if claimed_by and not _is_tower_bay(claimed_by):
+                    conn.execute(
+                        "UPDATE bays SET status = 'LANDED', ticker = ?, updated_at = ? WHERE bay_id = ?",
+                        (f"Ticket #{tid} {'reopened' if reopen else 'killed'} by ATC", now, claimed_by),
+                    )
+                conn.commit()
+            if claimed_by:
+                clear_flight_progress(claimed_by)
+                append_flight_log(claimed_by, "TICKET_CANCEL", msg, level="WARN")
+            self._send_json({"ok": True, "id": tid, "status": "open" if reopen else "cancelled", "message": msg})
             return
 
         # POST /api/tickets/<id>/complete
@@ -6673,7 +6800,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.7.1 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.2 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

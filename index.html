@@ -1475,6 +1475,9 @@
       lastTranscriptHtml: null,
       lastTranscriptKey: null,
       lastBaysHtml: null,
+      lastTicketsHtml: null,
+      ticketAssignees: {},
+      editingTicketId: null,
       teamBriefs: {},
       logDayFilter: 'today',
       knownDraftCount: null,
@@ -3449,50 +3452,185 @@
       });
     }
 
-    function renderTickets() {
+    function renderTickets(force = false) {
+      const listEl = $('ticketsList');
+      if (!listEl) return;
+      // Never clobber an open <select> dropdown or inline edit form during 2.5s auto-poll!
+      const act = document.activeElement;
+      if (!force && (state.editingTicketId !== null || (act && listEl.contains(act) && /^(SELECT|INPUT|TEXTAREA)$/.test(act.tagName)))) {
+        return;
+      }
+
       const tickets = state.data?.tickets || [];
       const localBays = (state.data?.bays || []).filter(b => b.is_local_pilot);
       if (!tickets.length) {
-        $('ticketsList').innerHTML = '<div class="empty">No Job Tickets posted yet. Post one above—any idle bay with Auto-Claim ON will self-claim it, or assign it manually!</div>';
+        const emptyHtml = '<div class="empty">No Job Tickets posted yet. Post one above—any idle bay with Auto-Claim ON will self-claim it, or assign it manually!</div>';
+        if (state.lastTicketsHtml !== emptyHtml) {
+          listEl.innerHTML = emptyHtml;
+          state.lastTicketsHtml = emptyHtml;
+        }
         return;
       }
-      $('ticketsList').innerHTML = tickets.map(t => {
-        const doneCls = t.status === 'done' ? 'resolved' : '';
-        const baySel = t.status === 'open'
-          ? `<select data-claim-bay="${t.id}" style="font-size:11px;padding:2px 5px">
-               ${localBays.map(b => `<option value="${esc(b.bay_id)}">${esc(b.bay_id)}</option>`).join('')}
-             </select>
+
+      const nextHtml = tickets.map(t => {
+        const isDone = t.status === 'done' || t.status === 'cancelled';
+        const isPaused = t.status === 'paused';
+        const isClaimed = t.status === 'claimed';
+        const isOpen = t.status === 'open';
+        const isEditing = state.editingTicketId === t.id;
+        const doneCls = isDone ? 'resolved' : '';
+        const chosenBay = state.ticketAssignees[t.id] || (localBays[0]?.bay_id || '');
+        const bayOptions = localBays.map(b => {
+          const shortM = (b.model || '').replace('cf/@cf/', '☁ ');
+          return `<option value="${esc(b.bay_id)}" ${b.bay_id === chosenBay ? 'selected' : ''}>${esc(b.bay_id)} (${esc(shortM)})</option>`;
+        }).join('');
+
+        const assignHtml = (isOpen || (isPaused && !t.claimed_by))
+          ? `<select data-claim-bay="${t.id}" style="font-size:11px;padding:2px 5px;max-width:210px" title="Select which pilot should claim and fly this Job Ticket">${bayOptions}</select>
              <button class="btn-xs btn-takeoff" data-claim-btn="${t.id}">Claim &amp; Fly ▸</button>`
-          : `<span class="tag">${esc(t.status)}: ${esc(t.claimed_by || '—')}</span>`;
+          : `<span class="tag" style="${isPaused ? 'color:var(--amber);border-color:rgba(251,191,36,.5)' : (t.status === 'cancelled' ? 'color:var(--red)' : '')}">${esc(t.status)}${t.claimed_by ? `: ${esc(t.claimed_by)}` : ''}</span>`;
+
+        const ctrlBtns = [
+          (!isDone ? `<button class="btn-xs" data-tkt-pause="${t.id}" data-paused="${isPaused ? '1' : '0'}" title="${isPaused ? 'Resume this Job Ticket (and clear gate / relaunch assigned pilot)' : 'Pause this Job Ticket and arm Hold-at-Gate on its pilot'}">${isPaused ? '▶ Resume' : '⏸ Pause'}</button>` : ''),
+          (!isDone ? `<button class="btn-xs" data-tkt-edit="${t.id}" title="Modify this ticket's title, instructions, or priority (sends a live steering cue if mid-flight!)">✏️ Edit</button>` : ''),
+          (!isOpen ? `<button class="btn-xs" data-tkt-reopen="${t.id}" title="Detach current pilot and reopen this ticket so you can assign another agent">↺ Reopen</button>` : ''),
+          (!isDone ? `<button class="btn-xs btn-danger" data-tkt-kill="${t.id}" title="Kill/cancel this Job Ticket immediately and detach any mid-flight pilot">✕ Kill</button>` : ''),
+        ].filter(Boolean).join('');
+
+        const bodyHtml = isEditing ? `
+          <div style="margin:6px 0;padding:7px 8px;border-radius:6px;border:1px solid rgba(56,189,248,.45);background:#0c1322">
+            <div class="form-row" style="gap:5px;margin-bottom:5px">
+              <input type="text" data-tkt-etitle="${t.id}" class="grow" value="${esc(t.title)}" style="font-size:11.5px;padding:3px 6px" placeholder="Ticket title…" />
+              <select data-tkt-econd="${t.id}" style="font-size:10.5px;padding:2px 5px">
+                ${['red','yellow','green','blue'].map(c => `<option value="${c}" ${t.condition === c ? 'selected' : ''}>${c.toUpperCase()}</option>`).join('')}
+              </select>
+            </div>
+            <textarea data-tkt-ebody="${t.id}" rows="3" style="width:100%;font-size:11px;padding:4px 6px;margin-bottom:5px">${esc(t.body)}</textarea>
+            <div style="display:flex;gap:5px;align-items:center">
+              <span style="font-size:10px;color:var(--muted)">${isClaimed ? `⚡ Sends live RED steering cue to ${esc(t.claimed_by)}` : 'Updates ticket in place'}</span>
+              <button class="btn-xs" style="margin-left:auto" data-tkt-ecancel="${t.id}">Cancel</button>
+              <button class="btn-xs btn-takeoff" data-tkt-esave="${t.id}">${isClaimed ? 'Save & Steer' : 'Save'}</button>
+            </div>
+          </div>
+        ` : `
+          <div style="font-weight:700;margin-bottom:3px">${esc(t.title)}</div>
+          <div class="passage-text" style="max-height:110px">${esc(t.body)}</div>
+        `;
+
         return `
           <div class="comm-item cond-${esc(t.condition)} ${doneCls}">
             <div class="card-hdr">
               <span class="cond-badge cb-${esc(t.condition)}">${esc(t.condition)}</span>
               <b>TKT #${t.id}</b>
               <span class="tag">cap:${esc(t.capability)}</span>
+              ${isPaused ? `<span class="tag" style="color:var(--amber)">⏸ PAUSED</span>` : ''}
               <span style="margin-left:auto">${esc((t.created_at || '').slice(11, 19))}Z</span>
             </div>
-            <div style="font-weight:700;margin-bottom:3px">${esc(t.title)}</div>
-            <div class="passage-text" style="max-height:110px">${esc(t.body)}</div>
-            ${t.summary ? `<div class="reasoning">Result (${esc(t.result_ref || 'done')}): ${esc(t.summary)}</div>` : ''}
-            <div class="tag-row" style="margin-top:7px;">
+            ${bodyHtml}
+            ${t.summary ? `<div class="reasoning">Result (${esc(t.result_ref || t.status)}): ${esc(t.summary)}</div>` : ''}
+            <div class="tag-row" style="margin-top:7px;flex-wrap:wrap;gap:5px">
               <span class="tag">by:${esc(t.created_by)}</span>
-              <span style="margin-left:auto;display:flex;gap:5px;align-items:center">${baySel}</span>
+              ${ctrlBtns}
+              <span style="margin-left:auto;display:flex;gap:5px;align-items:center;flex-wrap:wrap">${assignHtml}</span>
             </div>
           </div>
         `;
       }).join('');
 
-      document.querySelectorAll('button[data-claim-btn]').forEach(btn => {
+      if (!force && state.lastTicketsHtml === nextHtml) return;
+      const prevScroll = listEl.scrollTop;
+      listEl.innerHTML = nextHtml;
+      state.lastTicketsHtml = nextHtml;
+      listEl.scrollTop = prevScroll;
+
+      listEl.querySelectorAll('select[data-claim-bay]').forEach(sel => {
+        sel.onchange = () => { state.ticketAssignees[sel.dataset.claimBay] = sel.value; };
+      });
+      listEl.querySelectorAll('button[data-claim-btn]').forEach(btn => {
         btn.onclick = async () => {
           const tid = btn.dataset.claimBtn;
-          const bayId = document.querySelector(`select[data-claim-bay="${tid}"]`).value;
+          const sel = listEl.querySelector(`select[data-claim-bay="${tid}"]`);
+          const bayId = sel ? sel.value : (state.ticketAssignees[tid] || '');
+          if (!bayId) return toast('Pick a pilot first');
           const res = await api(`/api/tickets/${tid}/claim`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ bay_id: bayId, auto_launch: true }),
           });
           toast(res.ok ? `Ticket #${tid} claimed by ${bayId} — taking off!` : (res.error || 'Claim failed'));
+          state.lastTicketsHtml = null;
+          await refreshState();
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-pause]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tktPause;
+          const wantPause = btn.dataset.paused !== '1';
+          const res = await api(`/api/tickets/${tid}/pause`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paused: wantPause, relaunch: true }),
+          });
+          toast(res.ok ? res.message : (res.error || 'Pause toggle failed'));
+          state.lastTicketsHtml = null;
+          await refreshState();
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-edit]').forEach(btn => {
+        btn.onclick = () => {
+          const tid = Number(btn.dataset.tktEdit);
+          state.editingTicketId = (state.editingTicketId === tid) ? null : tid;
+          state.lastTicketsHtml = null;
+          renderTickets(true);
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-ecancel]').forEach(btn => {
+        btn.onclick = () => {
+          state.editingTicketId = null;
+          state.lastTicketsHtml = null;
+          renderTickets(true);
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-esave]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tktEsave;
+          const title = (listEl.querySelector(`input[data-tkt-etitle="${tid}"]`)?.value || '').trim();
+          const body = (listEl.querySelector(`textarea[data-tkt-ebody="${tid}"]`)?.value || '').trim();
+          const condition = listEl.querySelector(`select[data-tkt-econd="${tid}"]`)?.value || 'green';
+          const res = await api(`/api/tickets/${tid}/update`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title, body, condition, steer_live: true }),
+          });
+          state.editingTicketId = null;
+          state.lastTicketsHtml = null;
+          toast(res.ok ? res.message : (res.error || 'Update failed'));
+          await refreshState();
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-reopen]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tktReopen;
+          const res = await api(`/api/tickets/${tid}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reopen: true }),
+          });
+          state.lastTicketsHtml = null;
+          toast(res.ok ? res.message : (res.error || 'Reopen failed'));
+          await refreshState();
+        };
+      });
+      listEl.querySelectorAll('button[data-tkt-kill]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tktKill;
+          const res = await api(`/api/tickets/${tid}/cancel`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reopen: false }),
+          });
+          state.lastTicketsHtml = null;
+          toast(res.ok ? res.message : (res.error || 'Kill failed'));
           await refreshState();
         };
       });
