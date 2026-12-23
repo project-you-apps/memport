@@ -1,6 +1,6 @@
 # 06 · Native MCP Server & Hybrid Cloud/Local Fleet
 
-*← [05 · Blueprints, Resources & Tools](05-blueprints-resources-and-tools.md) · [Wiki Home](../README.md)*
+*← [05 · Blueprints, Resources & Tools](05-blueprints-resources-and-tools.md) · [Wiki Home](../README.md) · Next: [07 · Hands-On Tutorial →](07-hands-on-tutorial.md)*
 
 Memport is designed to play nicely with **both** your frontier coding agents (Antigravity, Claude Code, Cursor, T3 Code) **and** off-GPU cloud worker pools like Cloudflare Workers AI.
 
@@ -92,4 +92,4 @@ Because Memport is a clean local HTTP/1.1 API, you can also trigger workflows fr
 
 ---
 
-*← [Back to Memport Wiki Home](../README.md)*
+*Next: [07 · Hands-On Tutorial: Up to Your Elbows in 15 Minutes →](07-hands-on-tutorial.md) · [Back to Memport Wiki Home](../README.md)*

@@ -47,7 +47,7 @@ flowchart LR
    python server.py --host 127.0.0.1 --port 8350
    ```
    *(Optional env vars: `MEMPORT_CARTRIDGES_DIR`, `MEMPORT_MEMBOT_URL`, `MEMPORT_MEMBRAINE_URL`, `MEMPORT_OLLAMA_URL`, `MEMPORT_DEFAULT_MODEL`, plus `CF_ACCOUNT_ID` + `CF_API_TOKEN` for parallel Cloudflare Workers AI scouts.)*
-6. Open **`http://127.0.0.1:8350`** in your browser — the built-in **6-step Interactive Preflight Tour** walks you through your first live flight!
+6. Open **`http://127.0.0.1:8350`** in your browser — the built-in **6-step Interactive Preflight Tour** walks you through your first live flight, or jump straight into our **[📖 15-Minute Hands-On Tutorial (Up to Your Elbows)](docs/07-hands-on-tutorial.md)**!
 
 ---
 
@@ -61,8 +61,9 @@ Short, focused guides — pick any topic and read in ~2 minutes:
 | **[02 · Flight Deck, Desk View & Floating Palettes](docs/02-flight-deck-and-controls.md)** | Guarded Controller's Chair, Bay Cards, Live Streaming Progress Bars, Adobe-style Floating Palettes (`❐`), `◫ Layouts`, `TERSE/VERBOSE` Footprints, and `🖥 Desk View` |
 | **[03 · Teams, Autopilot & Safety Controls](docs/03-teams-autopilot-and-safety.md)** | `MANUAL` / `AUTO` / `AUTOPILOT` (3-pass batching), `🚦 Hold at Gate`, `🌀 Wrap Up`, `⏸ HOLD ALL`, Principal Task-Locks (`🔒`) & `✓ Ack & Release`, Cue Interjections, and Per-Story Draft Buffers |
 | **[04 · Persistent Memory, Why Notes & Concept Clusters](docs/04-memory-and-concept-clusters.md)** | Membot cartridges, Why Notes (`reasoning`), Targeted `membox_search` Episodic Recall, Hot Stacks, Shared Team Blackboard Carts, and Concept Clusters (`CC`) |
-| **[05 · Blueprints, Hangar, Resources & Tools](docs/05-blueprints-resources-and-tools.md)** | Unlimited Hangar vs. 10 Active Bays, 8 Safety-First Mission Blueprints (Newsroom, Personal Assistant, Office Manager, Repo Cartographer, Tech Radar CC, Polymath Colloquium, PR Review & Security Guardian, Incident Postmortem), Scoped `📦 Resources`, Per-Bay Tool Allowlists (incl. read-only `repo_scan` & `paper_search`), RSS Wire/Broadcast, and Flight Scheduler |
-| **[06 · Native MCP Server & Hybrid Cloud/Local Fleet](docs/06-mcp-api-and-hybrid-fleet.md)** | Connecting Antigravity / Claude Code / Cursor to `POST /mcp` (10 typed tools), Cloudflare Workers AI parallel scouts + Neuron Gauge, and Ollama VRAM tuning |
+| **[05 · Blueprints, Team Hangars, Resources & Tools](docs/05-blueprints-resources-and-tools.md)** | **Team Hangars** (`Park Team` / `Roll Out` / `Atomic Swap`) vs. 10 Active Bays, 8 Safety-First Mission Blueprints (Newsroom, Personal Assistant, Office Manager, Repo Cartographer, Tech Radar CC, Polymath Colloquium, PR Review & Security Guardian, Incident Postmortem), Scoped `📦 Resources`, Per-Bay Tool Allowlists (incl. read-only `repo_scan`, `paper_search`, `cf_image_gen`), RSS Wire/Broadcast, and Flight Scheduler |
+| **[06 · Native MCP Server & Hybrid Cloud/Local Fleet](docs/06-mcp-api-and-hybrid-fleet.md)** | Connecting Antigravity / Claude Code / Cursor to `POST /mcp` (10 typed tools), **Cloudflare Workers AI Control Center** (Live Model Catalog, 6-Signal Auto-Dispatch, Neuron Guard, Flux Image Studio), and Ollama VRAM tuning |
+| **[07 · Hands-On Tutorial: Up to Your Elbows in 15 Minutes](docs/07-hands-on-tutorial.md)** | **Start here after cloning!** 8 step-by-step live missions: `AI Newsroom` flight, Managing Editor interjections & `📥 My Desk` pop-up DMs, Team Hangar atomic swaps, read-only `repo_scan` audit, free Cloudflare `.env` + Flux art, parallel cloud Job Tickets, Membot Why Notes, and MCP hooks |
 
 ---
 
