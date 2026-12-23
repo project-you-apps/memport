@@ -605,6 +605,14 @@
       z-index: 200;
     }
     .toast.show { opacity: 1; }
+    .dm-popup {
+      position: fixed; right: 18px; bottom: 58px; z-index: 95;
+      width: min(360px, 92vw); background: #0f172a; border: 1px solid var(--cyan);
+      border-radius: 10px; padding: 10px 12px;
+      box-shadow: 0 14px 36px rgba(0,0,0,.7), 0 0 20px rgba(56,189,248,.22);
+      display: none; flex-direction: column; gap: 6px;
+    }
+    .dm-popup.show { display: flex; }
 
     /* Preflight Walkthrough */
     .tour-highlight {
@@ -1137,6 +1145,7 @@
       <div class="tabs">
         <button class="tab active" data-tab="cart">Cart &amp; Search</button>
         <button class="tab" data-tab="chat">💬 Chat Room</button>
+        <button class="tab" data-tab="desk" title="Your private Managing Editor Desk: Agent Direct Messages (DM_USER:), pop-up alerts &amp; private scratchpad">📥 My Desk <span id="deskUnreadBadge" style="display:none;background:var(--red);color:#fff;font-size:9.5px;padding:0 5px;border-radius:999px;margin-left:3px;font-weight:700"></span></button>
         <button class="tab" data-tab="hot">Hot Stack</button>
         <button class="tab" data-tab="transcript">Flight Log &amp; Transcript</button>
         <button class="tab" data-tab="drafts">Drafts &amp; Docs (Shared) <span id="newDraftBadge" style="display:none;color:var(--green);font-weight:700">● NEW</span></button>
@@ -1220,6 +1229,41 @@
         </div>
         <div id="draftContent" class="scroll">
           <div class="empty">Select a Markdown draft or doc above to preview (grouped by date).</div>
+        </div>
+      </div>
+
+      <!-- TAB: MY DESK (AGENT DIRECT MESSAGES + PRIVATE OPERATOR NOTES & ORDERS) -->
+      <div id="tab-desk" class="tab-pane" style="display:none;flex-direction:column;flex:1;min-height:0;">
+        <div class="toolbar" style="flex-wrap:wrap;gap:6px">
+          <span style="font-size:11.5px;font-weight:700;color:#e0f2fe">📥 Managing Editor Desk · Agent DMs &amp; Private Notes</span>
+          <button id="deskMarkReadBtn" class="btn-xs" style="margin-left:auto" title="Clear unread DM badge">✓ Mark All Read</button>
+          <button id="deskNotifBtn" class="btn-xs" title="Enable native browser/OS pop-up notifications when an agent sends a DM_USER alert">🔔 Desktop Pop-Ups</button>
+        </div>
+        <div style="display:flex;flex-direction:column;flex:1;min-height:0;gap:8px;padding:8px 10px;overflow:hidden">
+          <div style="display:flex;flex-direction:column;flex:1.1;min-height:130px;border:1px solid var(--border);border-radius:8px;background:#0b1220;overflow:hidden">
+            <div style="padding:5px 9px;border-bottom:1px solid var(--border);font-size:10.5px;font-weight:700;color:var(--cyan);display:flex;align-items:center;gap:6px">
+              <span>💬 Direct Messages from Agents</span>
+              <span style="font-weight:400;color:var(--muted)">(Agents pop up here via <code>DM_USER:</code> or DM replies)</span>
+            </div>
+            <div id="deskDmList" class="scroll" style="padding:8px 10px"></div>
+            <div style="display:flex;gap:5px;padding:6px 8px;border-top:1px solid var(--border);background:#0d1422">
+              <select id="deskDmTo" style="width:165px;font-size:11px;padding:3px 6px"></select>
+              <input id="deskDmInput" type="text" class="grow" placeholder="Reply or DM an agent directly (Enter to send)…" style="font-size:11.5px;padding:4px 7px" />
+              <button id="deskDmSendBtn" class="btn-xs btn-takeoff">Send DM ▸</button>
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;flex:0.9;min-height:130px;border:1px solid rgba(251,191,36,.35);border-radius:8px;background:#0b1220;overflow:hidden">
+            <div style="padding:5px 9px;border-bottom:1px solid var(--border);font-size:10.5px;font-weight:700;color:var(--amber);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span>🔒 My Private Notes &amp; Orders (USER ONLY)</span>
+              <span id="deskNotesStatus" style="font-weight:400;font-family:var(--mono);font-size:10px;color:var(--muted)">saved</span>
+              <button id="deskSaveNotesBtn" class="btn-xs btn-primary" style="margin-left:auto">💾 Save</button>
+              <button id="deskToTicketBtn" class="btn-xs btn-takeoff" title="Turn selected text (or current line) into a new Job Ticket">📋 → Job Ticket</button>
+              <button id="deskToResourceBtn" class="btn-xs" title="Pin selected text (or notes) into Scoped Resources as 🔒 USER ONLY">🔒 → Private Resource</button>
+              <button id="deskToRadioBtn" class="btn-xs" title="Copy selected text (or notes) into the ATC Radio composer">📢 → Radio</button>
+            </div>
+            <textarea id="deskNotesArea" style="flex:1;width:100%;border:0;border-radius:0;background:transparent;color:var(--text);padding:8px 10px;font-family:var(--sans);font-size:12px;line-height:1.5;resize:none" placeholder="Jot private editorial notes, draft orders, QA bugs, or ideas here… (Saved privately in local SQLite — never sent to agents unless you click an action above!)"></textarea>
+          </div>
         </div>
       </div>
     </section>
@@ -1314,6 +1358,18 @@
 
   <!-- CONTAINER FOR DETACHED FLOATING BAY PALETTES -->
   <div id="floatingLayer"></div>
+  <div id="dmPopup" class="dm-popup" role="alert">
+    <div style="display:flex;align-items:center;gap:6px">
+      <b id="dmPopupSender" style="font-size:12px;color:var(--cyan)">💬 Direct Message</b>
+      <span id="dmPopupModel" class="tag" style="font-size:9.5px"></span>
+      <button id="dmPopupCloseBtn" class="btn-xs" style="margin-left:auto">✕</button>
+    </div>
+    <div id="dmPopupText" style="font-size:11.5px;color:#e2e8f0;line-height:1.45;max-height:110px;overflow:auto"></div>
+    <div style="display:flex;gap:6px;justify-content:flex-end">
+      <button id="dmPopupOpenBtn" class="btn-xs btn-takeoff">📥 Open My Desk</button>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
 
   <!-- CUE INSPECTOR MODAL (CLICK ANY BAY'S YELLOW CUE BADGE) -->
@@ -1475,9 +1531,13 @@
       lastTranscriptHtml: null,
       lastTranscriptKey: null,
       lastBaysHtml: null,
-      lastTicketsHtml: null,
-      ticketAssignees: {},
+      lastTicketsKey: null,
+      ticketAssignees: (() => { try { return JSON.parse(localStorage.getItem('memport_ticket_assignees') || '{}'); } catch (_) { return {}; } })(),
+      baySteerDrafts: {},
       editingTicketId: null,
+      seenDmPopupId: null,
+      deskNotesLoaded: false,
+      deskNotesDirty: false,
       teamBriefs: {},
       logDayFilter: 'today',
       knownDraftCount: null,
@@ -2860,12 +2920,20 @@
     }
 
     async function takeoffBay(bayId, mission = '') {
+      let effMission = (mission || '').trim();
+      const staged = (state.baySteerDrafts[bayId] || '').trim();
+      if (staged) {
+        effMission = effMission ? `${effMission}\n\n[STAGED STEERING NOTE] ${staged}` : staged;
+        delete state.baySteerDrafts[bayId];
+        const inp = document.querySelector(`input[data-fp-note="${bayId}"]`);
+        if (inp) inp.value = '';
+      }
       const res = await api(`/api/bay/${encodeURIComponent(bayId)}/takeoff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mission }),
+        body: JSON.stringify({ mission: effMission }),
       });
-      toast(res.message || (res.ok ? `${bayId} taking off!` : 'Takeoff refused'));
+      toast(res.message || (res.ok ? `${bayId} taking off${staged ? ' (+ staged note!)' : ''}!` : 'Takeoff refused'));
       await refreshState();
     }
 
@@ -3025,6 +3093,12 @@
            </label>`
         ).join('');
 
+        // Never clobber an open palette while user is typing a steering note or interacting with its dropdowns!
+        const fpAct = document.activeElement;
+        if (fpAct && el.contains(fpAct) && /^(INPUT|TEXTAREA|SELECT)$/.test(fpAct.tagName)) {
+          continue;
+        }
+        const savedNoteVal = state.baySteerDrafts[bid] || '';
         el.querySelector('.fp-body').innerHTML = `
           <div class="form-row" style="align-items:center;gap:6px">
             <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">cart:</span>
@@ -3068,8 +3142,9 @@
             : ''}
           ${b.last_thought ? `<div class="fp-thought">💭 ${esc(b.last_thought)}</div>` : ''}
           <div class="form-row" style="gap:5px">
-            <input type="text" data-fp-note="${esc(bid)}" class="grow" placeholder="Quick steering note to ${esc(bid)} (Enter to send)…" style="font-size:11px;padding:3px 6px" />
-            <button class="btn-xs btn-primary" data-fp-sendnote="${esc(bid)}">Send</button>
+            <input type="text" data-fp-note="${esc(bid)}" class="grow" value="${esc(savedNoteVal)}" placeholder="Staged pre-flight / steering note (runs on Take Off or Job Claim, or click Send)…" style="font-size:11px;padding:3px 6px" title="Any text left here is preserved across Fuel/Model changes and automatically bundled when you launch this bay or assign it a Job Ticket!" />
+            <button class="btn-xs" data-fp-queuenote="${esc(bid)}" title="Queue this steering note in Comms Bus without launching immediately">Queue</button>
+            <button class="btn-xs btn-primary" data-fp-sendnote="${esc(bid)}" title="Send steering note and launch immediately if bay is idle">Send</button>
           </div>
           <div class="bay-actions">
             ${b.is_local_pilot ? `<button class="btn-xs btn-takeoff" data-fp-takeoff="${esc(bid)}" ${b.is_flying ? 'disabled' : ''}>▸ Take Off</button>` : ''}
@@ -3112,15 +3187,21 @@
           sb.onclick = () => promptAndSteer(sb.dataset.fpSteer, bid);
         });
         const noteInp = el.querySelector('[data-fp-note]');
-        const sendNote = async () => {
-          const txt = (noteInp?.value || '').trim();
+        if (noteInp) {
+          noteInp.oninput = () => { state.baySteerDrafts[bid] = noteInp.value; };
+        }
+        const sendNote = async (autoLaunchNow = true) => {
+          const txt = (noteInp?.value || state.baySteerDrafts[bid] || '').trim();
           if (!txt) return;
-          noteInp.value = '';
-          await sendCue({ from_agent: 'managing-editor', to_agent: bid, kind: 'order', condition: 'green', text: txt, auto_takeoff: !b.is_flying });
+          if (noteInp) noteInp.value = '';
+          delete state.baySteerDrafts[bid];
+          await sendCue({ from_agent: 'managing-editor', to_agent: bid, kind: 'order', condition: 'green', text: txt, auto_takeoff: autoLaunchNow && !b.is_flying });
         };
+        const queueBtn = el.querySelector('[data-fp-queuenote]');
+        if (queueBtn) queueBtn.onclick = () => sendNote(false);
         const noteBtn = el.querySelector('[data-fp-sendnote]');
-        if (noteBtn) noteBtn.onclick = sendNote;
-        if (noteInp) noteInp.onkeydown = (e) => { if (e.key === 'Enter') sendNote(); };
+        if (noteBtn) noteBtn.onclick = () => sendNote(true);
+        if (noteInp) noteInp.onkeydown = (e) => { if (e.key === 'Enter') sendNote(true); };
       }
     }
 
@@ -3455,20 +3536,30 @@
     function renderTickets(force = false) {
       const listEl = $('ticketsList');
       if (!listEl) return;
-      // Never clobber an open <select> dropdown or inline edit form during 2.5s auto-poll!
+      // Never clobber an open <select> dropdown, hovered dropdown, or inline edit form during 2.5s auto-poll!
       const act = document.activeElement;
-      if (!force && (state.editingTicketId !== null || (act && listEl.contains(act) && /^(SELECT|INPUT|TEXTAREA)$/.test(act.tagName)))) {
+      if (!force && (
+        state.editingTicketId !== null
+        || listEl.matches(':focus-within')
+        || listEl.querySelector('select:hover')
+        || (act && listEl.contains(act) && /^(SELECT|INPUT|TEXTAREA)$/.test(act.tagName))
+      )) {
         return;
       }
 
       const tickets = state.data?.tickets || [];
       const localBays = (state.data?.bays || []).filter(b => b.is_local_pilot);
+      // Diff strictly by server data signature (NOT selected option) so choosing an agent NEVER triggers a DOM rewrite!
+      const dataKey = JSON.stringify({
+        edit: state.editingTicketId,
+        bays: localBays.map(b => [b.bay_id, b.model]),
+        tickets: tickets.map(t => [t.id, t.status, t.claimed_by, t.condition, t.capability, t.title, t.body, t.summary, t.updated_at]),
+      });
+      if (!force && state.lastTicketsKey === dataKey) return;
+
       if (!tickets.length) {
-        const emptyHtml = '<div class="empty">No Job Tickets posted yet. Post one above—any idle bay with Auto-Claim ON will self-claim it, or assign it manually!</div>';
-        if (state.lastTicketsHtml !== emptyHtml) {
-          listEl.innerHTML = emptyHtml;
-          state.lastTicketsHtml = emptyHtml;
-        }
+        listEl.innerHTML = '<div class="empty">No Job Tickets posted yet. Post one above—any idle bay with Auto-Claim ON will self-claim it, or assign it manually!</div>';
+        state.lastTicketsKey = dataKey;
         return;
       }
 
@@ -3479,7 +3570,8 @@
         const isOpen = t.status === 'open';
         const isEditing = state.editingTicketId === t.id;
         const doneCls = isDone ? 'resolved' : '';
-        const chosenBay = state.ticketAssignees[t.id] || (localBays[0]?.bay_id || '');
+        const savedPick = state.ticketAssignees[String(t.id)] || '';
+        const chosenBay = localBays.some(b => b.bay_id === savedPick) ? savedPick : (localBays[0]?.bay_id || '');
         const bayOptions = localBays.map(b => {
           const shortM = (b.model || '').replace('cf/@cf/', '☁ ');
           return `<option value="${esc(b.bay_id)}" ${b.bay_id === chosenBay ? 'selected' : ''}>${esc(b.bay_id)} (${esc(shortM)})</option>`;
@@ -3487,12 +3579,12 @@
 
         const assignHtml = (isOpen || (isPaused && !t.claimed_by))
           ? `<select data-claim-bay="${t.id}" style="font-size:11px;padding:2px 5px;max-width:210px" title="Select which pilot should claim and fly this Job Ticket">${bayOptions}</select>
-             <button class="btn-xs btn-takeoff" data-claim-btn="${t.id}">Claim &amp; Fly ▸</button>`
+             <button class="btn-xs btn-takeoff" data-claim-btn="${t.id}" title="Assign &amp; launch this pilot (automatically bundles any staged steering note in its palette!)">Claim &amp; Fly ▸</button>`
           : `<span class="tag" style="${isPaused ? 'color:var(--amber);border-color:rgba(251,191,36,.5)' : (t.status === 'cancelled' ? 'color:var(--red)' : '')}">${esc(t.status)}${t.claimed_by ? `: ${esc(t.claimed_by)}` : ''}</span>`;
 
         const ctrlBtns = [
           (!isDone ? `<button class="btn-xs" data-tkt-pause="${t.id}" data-paused="${isPaused ? '1' : '0'}" title="${isPaused ? 'Resume this Job Ticket (and clear gate / relaunch assigned pilot)' : 'Pause this Job Ticket and arm Hold-at-Gate on its pilot'}">${isPaused ? '▶ Resume' : '⏸ Pause'}</button>` : ''),
-          (!isDone ? `<button class="btn-xs" data-tkt-edit="${t.id}" title="Modify this ticket's title, instructions, or priority (sends a live steering cue if mid-flight!)">✏️ Edit</button>` : ''),
+          `<button class="btn-xs" data-tkt-edit="${t.id}" title="Edit this ticket's title, instructions, or priority directly in the Job Board (sends a live steering cue if mid-flight!)">✏️ Edit</button>`,
           (!isOpen ? `<button class="btn-xs" data-tkt-reopen="${t.id}" title="Detach current pilot and reopen this ticket so you can assign another agent">↺ Reopen</button>` : ''),
           (!isDone ? `<button class="btn-xs btn-danger" data-tkt-kill="${t.id}" title="Kill/cancel this Job Ticket immediately and detach any mid-flight pilot">✕ Kill</button>` : ''),
         ].filter(Boolean).join('');
@@ -3507,7 +3599,7 @@
             </div>
             <textarea data-tkt-ebody="${t.id}" rows="3" style="width:100%;font-size:11px;padding:4px 6px;margin-bottom:5px">${esc(t.body)}</textarea>
             <div style="display:flex;gap:5px;align-items:center">
-              <span style="font-size:10px;color:var(--muted)">${isClaimed ? `⚡ Sends live RED steering cue to ${esc(t.claimed_by)}` : 'Updates ticket in place'}</span>
+              <span style="font-size:10px;color:var(--muted)">${isClaimed ? `⚡ Sends live RED steering cue to ${esc(t.claimed_by)}` : 'Updates ticket right in the Job Board'}</span>
               <button class="btn-xs" style="margin-left:auto" data-tkt-ecancel="${t.id}">Cancel</button>
               <button class="btn-xs btn-takeoff" data-tkt-esave="${t.id}">${isClaimed ? 'Save & Steer' : 'Save'}</button>
             </div>
@@ -3537,28 +3629,42 @@
         `;
       }).join('');
 
-      if (!force && state.lastTicketsHtml === nextHtml) return;
       const prevScroll = listEl.scrollTop;
       listEl.innerHTML = nextHtml;
-      state.lastTicketsHtml = nextHtml;
+      state.lastTicketsKey = dataKey;
       listEl.scrollTop = prevScroll;
 
+      // Explicitly lock DOM <select>.value and persist changes in localStorage!
       listEl.querySelectorAll('select[data-claim-bay]').forEach(sel => {
-        sel.onchange = () => { state.ticketAssignees[sel.dataset.claimBay] = sel.value; };
+        const tidKey = String(sel.dataset.claimBay);
+        const saved = state.ticketAssignees[tidKey];
+        if (saved && [...sel.options].some(o => o.value === saved)) {
+          sel.value = saved;
+        }
+        sel.onchange = () => {
+          state.ticketAssignees[tidKey] = sel.value;
+          try { localStorage.setItem('memport_ticket_assignees', JSON.stringify(state.ticketAssignees)); } catch (_) {}
+        };
       });
       listEl.querySelectorAll('button[data-claim-btn]').forEach(btn => {
         btn.onclick = async () => {
           const tid = btn.dataset.claimBtn;
           const sel = listEl.querySelector(`select[data-claim-bay="${tid}"]`);
-          const bayId = sel ? sel.value : (state.ticketAssignees[tid] || '');
+          const bayId = sel ? sel.value : (state.ticketAssignees[String(tid)] || '');
           if (!bayId) return toast('Pick a pilot first');
+          const stagedNote = (state.baySteerDrafts[bayId] || '').trim();
           const res = await api(`/api/tickets/${tid}/claim`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ bay_id: bayId, auto_launch: true }),
+            body: JSON.stringify({ bay_id: bayId, auto_launch: true, mission_note: stagedNote }),
           });
-          toast(res.ok ? `Ticket #${tid} claimed by ${bayId} — taking off!` : (res.error || 'Claim failed'));
-          state.lastTicketsHtml = null;
+          if (res.ok && stagedNote) {
+            delete state.baySteerDrafts[bayId];
+            const inp = document.querySelector(`input[data-fp-note="${bayId}"]`);
+            if (inp) inp.value = '';
+          }
+          toast(res.ok ? `Ticket #${tid} claimed by ${bayId}${stagedNote ? ' (+ staged steering note!)' : ''} — taking off!` : (res.error || 'Claim failed'));
+          state.lastTicketsKey = null;
           await refreshState();
         };
       });
@@ -3572,7 +3678,7 @@
             body: JSON.stringify({ paused: wantPause, relaunch: true }),
           });
           toast(res.ok ? res.message : (res.error || 'Pause toggle failed'));
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           await refreshState();
         };
       });
@@ -3580,14 +3686,14 @@
         btn.onclick = () => {
           const tid = Number(btn.dataset.tktEdit);
           state.editingTicketId = (state.editingTicketId === tid) ? null : tid;
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           renderTickets(true);
         };
       });
       listEl.querySelectorAll('button[data-tkt-ecancel]').forEach(btn => {
         btn.onclick = () => {
           state.editingTicketId = null;
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           renderTickets(true);
         };
       });
@@ -3603,7 +3709,7 @@
             body: JSON.stringify({ title, body, condition, steer_live: true }),
           });
           state.editingTicketId = null;
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           toast(res.ok ? res.message : (res.error || 'Update failed'));
           await refreshState();
         };
@@ -3616,7 +3722,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ reopen: true }),
           });
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           toast(res.ok ? res.message : (res.error || 'Reopen failed'));
           await refreshState();
         };
@@ -3629,7 +3735,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ reopen: false }),
           });
-          state.lastTicketsHtml = null;
+          state.lastTicketsKey = null;
           toast(res.ok ? res.message : (res.error || 'Kill failed'));
           await refreshState();
         };
@@ -4015,6 +4121,20 @@
           const armed = data.schedules.filter(x => x.enabled).length;
           sb.textContent = armed ? `🕒 Schedules (${armed})` : '🕒 Schedules';
         }
+        const dmBadge = $('deskUnreadBadge');
+        if (dmBadge) {
+          const nUnread = Number(data.unread_dms || 0);
+          dmBadge.textContent = String(nUnread);
+          dmBadge.style.display = nUnread > 0 ? 'inline-block' : 'none';
+        }
+        if (data.latest_dm && data.latest_dm.id) {
+          if (state.seenDmPopupId === null) {
+            state.seenDmPopupId = data.latest_dm.id;
+          } else if (data.latest_dm.id > state.seenDmPopupId) {
+            state.seenDmPopupId = data.latest_dm.id;
+            showDmPopup(data.latest_dm);
+          }
+        }
         populateModelAndTargetSelectors();
         renderBays();
         renderFloatingPalettes();
@@ -4023,6 +4143,7 @@
         renderDraftList();
         renderHotStack();
         if (state.activeTab === 'chat') await loadChatRoom(false);
+        if (state.activeTab === 'desk') await loadMyDesk(false);
         if (state.activeTab === 'transcript') await loadTranscript();
       } catch (uiErr) {
         console.error('[Memport UI sync error]', uiErr);
@@ -4041,6 +4162,7 @@
         document.querySelectorAll('.tab-pane').forEach(p => p.style.display = p.id === `tab-${state.activeTab}` ? 'flex' : 'none');
         if (state.activeTab === 'cart') await loadCartBrowse();
         if (state.activeTab === 'chat') await loadChatRoom(true);
+        if (state.activeTab === 'desk') await loadMyDesk(true);
         if (state.activeTab === 'hot') renderHotStack();
         if (state.activeTab === 'transcript') await loadTranscript();
         if (state.activeTab === 'drafts' && $('draftSelect').value) await loadDraft();
@@ -4411,6 +4533,158 @@
     $('cfModalCloseBtn').onclick = () => $('cfModalBackdrop').classList.remove('open');
     $('cfModalDoneBtn').onclick = () => $('cfModalBackdrop').classList.remove('open');
     $('cfModalBackdrop').onclick = (e) => { if (e.target === $('cfModalBackdrop')) $('cfModalBackdrop').classList.remove('open'); };
+
+    // v0.7.3 MY DESK (AGENT DIRECT MESSAGES + POP-UP NOTIFICATIONS + PRIVATE OPERATOR NOTES)
+    // ─────────────────────────────────────────────────────────────────────────
+    function showDmPopup(dm) {
+      if (!dm) return;
+      $('dmPopupSender').textContent = `💬 DM from ${dm.sender || 'Agent'}`;
+      $('dmPopupModel').textContent = (dm.model || '').replace('cf/@cf/', '☁ ');
+      $('dmPopupText').textContent = dm.text || '';
+      $('dmPopup').classList.add('show');
+      if (window.Notification && Notification.permission === 'granted') {
+        try {
+          new Notification(`Memport DM · ${dm.sender || 'Agent'}`, { body: (dm.text || '').slice(0, 180) });
+        } catch (_) {}
+      }
+    }
+
+    async function loadMyDesk(markRead = false) {
+      const r = await api('/api/desk');
+      if (!r.ok) return;
+      const dms = r.dms || [];
+      const listEl = $('deskDmList');
+      if (listEl) {
+        listEl.innerHTML = dms.map(m => {
+          const isHuman = m.sender_kind === 'human';
+          return `
+            <div class="card-item" style="margin-bottom:6px;padding:7px 9px;border-color:${isHuman ? 'rgba(56,189,248,.35)' : 'rgba(167,139,250,.45)'}">
+              <div style="display:flex;align-items:center;gap:6px;margin-bottom:3px;flex-wrap:wrap">
+                <b style="font-size:11.5px;color:${isHuman ? 'var(--cyan)' : '#e9d5ff'}">${isHuman ? '👤' : '💬'} ${esc(m.sender)}</b>
+                ${m.model ? `<span class="tag" style="font-size:9.5px">${esc(m.model.replace('cf/@cf/', '☁ '))}</span>` : ''}
+                ${m.ref ? `<span class="tag" style="font-size:9.5px">${esc(m.ref)}</span>` : ''}
+                <span style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--muted)">${esc((m.created_at || '').slice(11, 19))}Z</span>
+              </div>
+              <div style="font-size:12px;line-height:1.45;white-space:pre-wrap">${esc(m.text)}</div>
+            </div>
+          `;
+        }).join('') || `<div class="empty" style="padding:14px">No Direct Messages yet. Agents can pop up a DM here via <code>DM_USER:</code>, or DM any agent below!</div>`;
+        listEl.scrollTop = listEl.scrollHeight;
+      }
+
+      const toSel = $('deskDmTo');
+      if (toSel) {
+        const curV = toSel.value;
+        const localBays = (state.data?.bays || []).filter(b => b.is_local_pilot);
+        toSel.innerHTML = localBays.map(b => `<option value="${esc(b.bay_id)}">To: ${esc(b.bay_id)}</option>`).join('') || '<option value="">(no active bays)</option>';
+        if (curV && [...toSel.options].some(o => o.value === curV)) toSel.value = curV;
+      }
+
+      const notesEl = $('deskNotesArea');
+      if (notesEl && (!state.deskNotesLoaded || !state.deskNotesDirty)) {
+        notesEl.value = r.notes || '';
+        state.deskNotesLoaded = true;
+      }
+      if (markRead && dms.length) {
+        const maxId = Math.max(...dms.map(m => Number(m.id || 0)));
+        if (maxId > Number(r.read_id || 0)) {
+          await api('/api/desk/dm-read', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ last_id: maxId }) });
+          const b = $('deskUnreadBadge');
+          if (b) b.style.display = 'none';
+        }
+      }
+    }
+
+    let _deskSaveTimer = null;
+    async function saveDeskNotes(silent = false) {
+      const notes = $('deskNotesArea')?.value || '';
+      const r = await api('/api/desk/notes', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ notes }) });
+      if (r.ok) {
+        state.deskNotesDirty = false;
+        if ($('deskNotesStatus')) $('deskNotesStatus').textContent = `saved ${new Date().toLocaleTimeString([], { hour12: false })}`;
+        if (!silent) toast('💾 Saved My Desk private notes');
+      }
+    }
+
+    function getDeskSelectedOrAllText() {
+      const ta = $('deskNotesArea');
+      if (!ta) return '';
+      const sel = ta.value.slice(ta.selectionStart || 0, ta.selectionEnd || 0).trim();
+      return sel || ta.value.trim();
+    }
+
+    $('dmPopupCloseBtn').onclick = () => $('dmPopup').classList.remove('show');
+    $('dmPopupOpenBtn').onclick = () => {
+      $('dmPopup').classList.remove('show');
+      document.querySelector('.tab[data-tab="desk"]')?.click();
+    };
+    $('deskMarkReadBtn').onclick = async () => {
+      await api('/api/desk/dm-read', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+      $('deskUnreadBadge').style.display = 'none';
+      toast('✓ Marked all DMs read');
+    };
+    $('deskNotifBtn').onclick = async () => {
+      if (!window.Notification) return toast('Browser does not support desktop notifications');
+      const perm = await Notification.requestPermission();
+      toast(perm === 'granted' ? '🔔 Desktop DM pop-ups enabled!' : `Notification permission: ${perm}`);
+    };
+    const sendDeskDm = async () => {
+      const toBay = $('deskDmTo')?.value || '';
+      const text = ($('deskDmInput')?.value || '').trim();
+      if (!text) return;
+      $('deskDmInput').value = '';
+      const r = await api('/api/desk/dm-reply', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ to_bay: toBay, text, sender: $('chatHandle')?.value || 'Managing Editor', dispatch: true }),
+      });
+      toast(r.ok ? `💬 Sent DM to ${toBay || 'Desk'}${r.launched ? ' (pilot responding…)' : ''}` : (r.error || 'DM failed'));
+      await loadMyDesk(true);
+    };
+    $('deskDmSendBtn').onclick = sendDeskDm;
+    $('deskDmInput').onkeydown = (e) => { if (e.key === 'Enter') sendDeskDm(); };
+    $('deskNotesArea').oninput = () => {
+      state.deskNotesDirty = true;
+      if ($('deskNotesStatus')) $('deskNotesStatus').textContent = 'unsaved…';
+      clearTimeout(_deskSaveTimer);
+      _deskSaveTimer = setTimeout(() => saveDeskNotes(true), 1200);
+    };
+    $('deskSaveNotesBtn').onclick = () => saveDeskNotes(false);
+    $('deskToTicketBtn').onclick = () => {
+      const txt = getDeskSelectedOrAllText();
+      if (!txt) return toast('Write or select a note first');
+      const lines = txt.split('\n').map(x => x.trim()).filter(Boolean);
+      document.querySelector('.tab[data-rtab="tickets"]')?.click();
+      if ($('tktTitle')) $('tktTitle').value = lines[0].slice(0, 90);
+      if ($('tktBody')) $('tktBody').value = txt;
+      $('tktTitle')?.focus();
+      toast('📋 Copied note to Job Ticket composer — click Post Ticket!');
+    };
+    $('deskToResourceBtn').onclick = async () => {
+      const txt = getDeskSelectedOrAllText();
+      if (!txt) return toast('Write or select a note first');
+      const r = await api('/api/resources', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({
+          scope_type: 'user',
+          scope_id: 'managing-editor',
+          kind: 'note',
+          label: `Desk Note · ${txt.split('\n')[0].slice(0, 44)}`,
+          uri: `desk://note-${Date.now()}`,
+          notes: txt.slice(0, 900),
+        }),
+      });
+      toast(r.ok ? '🔒 Saved to Private Resources (USER ONLY)!' : (r.error || 'Could not save'));
+      await refreshState();
+    };
+    $('deskToRadioBtn').onclick = () => {
+      const txt = getDeskSelectedOrAllText();
+      if (!txt) return toast('Write or select a note first');
+      document.querySelector('.tab[data-rtab="comms"]')?.click();
+      if ($('msgText')) { $('msgText').value = txt; $('msgText').focus(); }
+      toast('📢 Copied note to ATC Radio composer!');
+    };
 
     $('hangarBtn').onclick = () => openHangarModal('team-hangar');
     $('hangarTabTeamHangar').onclick = () => openHangarModal('team-hangar');

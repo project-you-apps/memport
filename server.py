@@ -3433,9 +3433,10 @@ def _execute_bay_flight(
                 f"You are replying directly in chat channel #{chat_origin_chan}. Speak naturally and directly to the user/team without adding HANDOFF_TO unless explicitly asked.\n"
                 if is_chat_reply
                 else (
-                    f"If you want to hand off or ask a follow-up question to another worker bay (ai-researcher, ai-analyst, ai-journalist), "
-                    f"end your response with one optional line:\n"
-                    f"HANDOFF_TO: <bay_id> | <one-sentence question or handoff note>"
+                    f"If you want to hand off or ask a follow-up question to another worker bay, end with one optional line:\n"
+                    f"HANDOFF_TO: <bay_id> | <one-sentence question or handoff note>\n"
+                    f"If you need to directly alert or ask the human Managing Editor (pop-up DM in their My Desk inbox), include one optional line:\n"
+                    f"DM_USER: <concise direct message or question>"
                 )
             )
         )
@@ -3504,18 +3505,32 @@ def _execute_bay_flight(
                 level="WARN",
             )
 
-        # Extract optional HANDOFF_TO line
+        # Extract optional HANDOFF_TO and DM_USER lines
         handoff_target = ""
         handoff_msg = ""
+        dm_user_msgs: list[str] = []
         clean_lines = []
         for line in response_text.splitlines():
             m_ho = re.match(r"^\s*HANDOFF_TO:\s*([a-zA-Z0-9._-]+)\s*\|\s*(.+)$", line)
+            m_dm = re.match(r"^\s*DM_USER:\s*(.+)$", line)
             if m_ho:
                 handoff_target = m_ho.group(1).strip()
                 handoff_msg = m_ho.group(2).strip()
+            elif m_dm:
+                dm_user_msgs.append(m_dm.group(1).strip())
             else:
                 clean_lines.append(line)
         deliverable = "\n".join(clean_lines).strip()
+        for dm_txt in dm_user_msgs[:3]:
+            post_chat_message(
+                "dm-managing-editor",
+                bay["label"],
+                dm_txt,
+                sender_kind="dm",
+                model=model,
+                ref=f"bay:{bay_id}",
+            )
+            append_flight_log(bay_id, "DM_USER", f"Sent direct pop-up DM to Managing Editor: {dm_txt[:120]}")
 
         # Imprint deliverable to Membot cart (if cart exists on disk; otherwise save to flight log & note cleanly)
         result_ref = ""
@@ -5053,9 +5068,32 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             "seal_hash": dm.get("seal_hash", ""),
         })
 
+    # Direct Messages / Operator Desk unread count & newest DM (for pop-up alerts!)
+    latest_dm: dict[str, Any] | None = None
+    unread_dms = 0
+    try:
+        with _DB_LOCK, get_db() as conn:
+            r_read = conn.execute("SELECT v FROM kv_settings WHERE k = 'operator_dm_read_id'").fetchone()
+            read_id = int(r_read["v"]) if (r_read and str(r_read["v"]).isdigit()) else 0
+            r_last = conn.execute(
+                "SELECT * FROM chat_messages WHERE channel = 'dm-managing-editor' AND sender_kind != 'human' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if r_last:
+                latest_dm = dict(r_last)
+            unread_dms = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM chat_messages WHERE channel = 'dm-managing-editor' AND sender_kind != 'human' AND id > ?",
+                    (read_id,),
+                ).fetchone()[0]
+            )
+    except Exception:
+        pass
+
     return {
         "server_time": utc_now(),
-        "version": "0.7.2",
+        "version": "0.7.3",
+        "latest_dm": latest_dm,
+        "unread_dms": unread_dms,
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -5269,7 +5307,30 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            return
+
+        if path == "/api/desk":
+            with _DB_LOCK, get_db() as conn:
+                dms = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM chat_messages WHERE channel = 'dm-managing-editor' ORDER BY id DESC LIMIT 50"
+                    ).fetchall()
+                ]
+                dms.reverse()
+                n_row = conn.execute("SELECT v, updated_at FROM kv_settings WHERE k = 'operator_desk_notes'").fetchone()
+                r_row = conn.execute("SELECT v FROM kv_settings WHERE k = 'operator_dm_read_id'").fetchone()
+            read_id = int(r_row["v"]) if (r_row and str(r_row["v"]).isdigit()) else 0
+            unread = sum(1 for m in dms if m.get("sender_kind") != "human" and int(m["id"]) > read_id)
+            self._send_json({
+                "ok": True,
+                "dms": dms,
+                "notes": (n_row["v"] if n_row else ""),
+                "notes_updated_at": (n_row["updated_at"] if n_row else ""),
+                "read_id": read_id,
+                "unread": unread,
+            })
             return
 
         if path == "/api/cloudflare/status":
@@ -6549,12 +6610,65 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "id": tid, "status": "open", "created_at": now}, 201)
             return
 
-        # POST /api/tickets/<id>/claim — atomic claim (+ optional immediate takeoff)
+        # POST /api/desk/notes — Save Managing Editor's private My Desk scratchpad notes (never exposed to agents!)
+        if path == "/api/desk/notes":
+            notes_txt = str(body.get("notes", ""))[:30000]
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('operator_desk_notes', ?, ?)",
+                    (notes_txt, now),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "updated_at": now, "length": len(notes_txt)})
+            return
+
+        # POST /api/desk/dm-read — Mark agent DMs read up to last_id
+        if path == "/api/desk/dm-read":
+            last_id = int(body.get("last_id") or 0)
+            with _DB_LOCK, get_db() as conn:
+                if not last_id:
+                    r = conn.execute("SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = 'dm-managing-editor'").fetchone()
+                    last_id = int(r[0]) if r else 0
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('operator_dm_read_id', ?, ?)",
+                    (str(last_id), now),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "read_id": last_id})
+            return
+
+        # POST /api/desk/dm-reply — Send a DM from My Desk directly to an agent (and optionally trigger reply)
+        if path == "/api/desk/dm-reply":
+            target_bay = str(body.get("to_bay") or "").strip()
+            text = str(body.get("text") or "").strip()
+            sender = str(body.get("sender") or "Managing Editor").strip() or "Managing Editor"
+            dispatch = bool(body.get("dispatch", True))
+            if not text:
+                self._send_json({"error": "text is required"}, 400)
+                return
+            mid = post_chat_message(
+                "dm-managing-editor",
+                sender,
+                (f"@{target_bay} {text}" if target_bay and not text.startswith("@") else text),
+                sender_kind="human",
+                ref=(f"bay:{target_bay}" if target_bay else ""),
+            )
+            launched = False
+            if dispatch and target_bay and not _is_tower_bay(target_bay):
+                launched, _ = launch_bay_flight(
+                    target_bay,
+                    mission=f"[CHAT #dm-managing-editor DM from {sender}] {text}\nReply concisely and directly to {sender} in their private My Desk DM thread.",
+                )
+            self._send_json({"ok": True, "id": mid, "to_bay": target_bay, "launched": launched}, 201)
+            return
+
+        # POST /api/tickets/<id>/claim — atomic claim (+ optional staged pre-flight mission_note & immediate takeoff)
         m_claim = re.match(r"^/api/tickets/(\d+)/claim$", path)
         if m_claim:
             tid = int(m_claim.group(1))
             bay_id = str(body.get("bay_id", "")).strip()
             auto_launch = bool(body.get("auto_launch", True))
+            mission_note = str(body.get("mission_note", "")).strip()
             if not bay_id:
                 self._send_json({"error": "bay_id is required"}, 400)
                 return
@@ -6578,9 +6692,14 @@ class MemportHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": "Ticket already claimed or not found"}, 409)
                     return
             _CANCELLED_TICKETS.discard(tid)
-            append_flight_log(bay_id, "TICKET_CLAIM", f"Claimed Job Ticket #{tid}")
-            launched, launch_msg = (launch_bay_flight(bay_id, ticket_id=tid) if auto_launch else (False, ""))
-            self._send_json({"ok": True, "id": tid, "claimed_by": bay_id, "launched": launched, "message": launch_msg})
+            append_flight_log(
+                bay_id,
+                "TICKET_CLAIM",
+                f"Claimed Job Ticket #{tid}" + (f" (+ staged steering note: {mission_note[:90]})" if mission_note else ""),
+            )
+            eff_mission = f"[STAGED PRE-FLIGHT STEERING NOTE FROM ATC] {mission_note}" if mission_note else ""
+            launched, launch_msg = (launch_bay_flight(bay_id, mission=eff_mission, ticket_id=tid) if auto_launch else (False, ""))
+            self._send_json({"ok": True, "id": tid, "claimed_by": bay_id, "launched": launched, "with_staged_note": bool(mission_note), "message": launch_msg})
             return
 
         # POST /api/tickets/<id>/pause — Pause or Resume a Job Ticket directly from its card
@@ -6800,7 +6919,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.7.2 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.3 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
