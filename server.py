@@ -5104,7 +5104,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.7.4",
+        "version": "0.7.5",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "membot_url": BRIDGE.url,
@@ -5320,7 +5320,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.5", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/desk":
@@ -5621,40 +5621,65 @@ class MemportHandler(BaseHTTPRequestHandler):
                 return
             mid = post_chat_message(chan, sender, text, sender_kind=sender_kind)
             dispatched: list[str] = []
-            # Parse explicit @mentions (e.g. @ai-analyst, @ai-researcher, @ai-newsroom) for controlled turn-taking
-            mentions = list(dict.fromkeys(re.findall(r"@([a-zA-Z0-9._-]+)", text)))
-            if mentions:
+            # Meeting Room dispatch:
+            #  - @bay_id   -> directly addressed to that specific pilot
+            #  - @team_id  -> wakes up ALL active pilots on that team (or /launch runs full pipeline)
+            #  - plain msg in #<team_id> (no @) -> wakes up the whole active team as a room discussion!
+            if sender_kind == "human":
+                mentions = list(dict.fromkeys(re.findall(r"@([a-zA-Z0-9._-]+)", text)))
                 with _DB_LOCK, get_db() as conn:
                     bay_ids = {r[0] for r in conn.execute("SELECT bay_id FROM bays WHERE is_tower = 0").fetchall()}
-                    team_ids = {r[0] for r in conn.execute("SELECT team_id FROM teams").fetchall()}
-                for m_id in mentions[:4]:
-                    if m_id in team_ids:
-                        if re.match(r"^\s*/launch\b", text, flags=re.I):
-                            clean_b = re.sub(r"^\s*/launch\s*", "", text, flags=re.I).strip()
-                            ok, _ = launch_team_cycle(m_id, brief=f"[TEAM BRIEF from #{chan}/{sender}] {clean_b}")
-                            if ok:
-                                dispatched.append(f"team:{m_id}")
-                        else:
-                            # Conversational team ping (does NOT trigger full 3-stage pipeline!)
-                            with _DB_LOCK, get_db() as conn:
-                                tr = conn.execute("SELECT stage_order_json FROM teams WHERE team_id = ?", (m_id,)).fetchone()
-                            lead = ""
-                            try:
-                                stg = json.loads((tr["stage_order_json"] if tr else "[]") or "[]")
-                                lead = stg[0] if stg else ""
-                            except Exception:
-                                lead = ""
-                            if lead and lead in bay_ids:
-                                ok, _ = launch_bay_flight(
-                                    lead,
-                                    mission=f"[CHAT #{chan} @mention from {sender}] {text}\nReply concisely on behalf of the {m_id} crew in #{chan} (conversational check-in only — do not run a full production pipeline).",
-                                )
-                                if ok:
-                                    dispatched.append(lead)
-                    elif m_id in bay_ids:
-                        ok, _ = launch_bay_flight(m_id, mission=f"[CHAT #{chan} @mention from {sender}] {text}\nReply concisely and helpfully for the #{chan} chat room.")
+                    team_rows_c = [dict(r) for r in conn.execute("SELECT team_id, stage_order_json, parked FROM teams").fetchall()]
+                team_map = {t["team_id"]: t for t in team_rows_c}
+
+                def _active_team_bays(tid: str) -> list[str]:
+                    tr = team_map.get(tid)
+                    if not tr or int(tr.get("parked") or 0):
+                        return []
+                    try:
+                        stg = json.loads(tr.get("stage_order_json") or "[]")
+                    except Exception:
+                        stg = []
+                    return [b for b in stg if b in bay_ids][:6]
+
+                is_launch_cmd = bool(re.match(r"^\s*/launch\b", text, flags=re.I))
+                targets: dict[str, str] = {}  # bay_id -> 'direct' | 'room'
+
+                if is_launch_cmd:
+                    launch_tids = [m for m in mentions if m in team_map]
+                    if not launch_tids and chan in team_map:
+                        launch_tids = [chan]
+                    clean_b = re.sub(r"^\s*/launch\s*", "", text, flags=re.I).strip()
+                    for ltid in launch_tids[:2]:
+                        ok, _ = launch_team_cycle(ltid, brief=f"[TEAM BRIEF from #{chan}/{sender}] {clean_b}")
                         if ok:
-                            dispatched.append(m_id)
+                            dispatched.append(f"team:{ltid}")
+                else:
+                    for m_id in mentions:
+                        if m_id in bay_ids:
+                            targets[m_id] = "direct"
+                        elif m_id in team_map:
+                            for tb in _active_team_bays(m_id):
+                                targets.setdefault(tb, "room")
+                    # Plain room message (no @mentions) inside an active team channel wakes up the whole room!
+                    if not mentions and chan in team_map:
+                        for tb in _active_team_bays(chan):
+                            targets.setdefault(tb, "room")
+
+                    for bid, addr_mode in list(targets.items())[:6]:
+                        if addr_mode == "direct":
+                            m_txt = (
+                                f"[CHAT #{chan} DIRECTLY ADDRESSED TO YOU (@{bid}) from {sender}] {text}\n"
+                                f"You were directly @-mentioned by {sender} — respond directly and concisely from your own perspective in #{chan}."
+                            )
+                        else:
+                            m_txt = (
+                                f"[CHAT #{chan} ROOM MESSAGE to the whole team from {sender}] {text}\n"
+                                f"{sender} is addressing the whole #{chan} meeting room — chime in concisely from your own role/angle, react to teammates if relevant, and do NOT repeat a teammate's exact words."
+                            )
+                        ok, _ = launch_bay_flight(bid, mission=m_txt)
+                        if ok:
+                            dispatched.append(bid)
             self._send_json({"ok": True, "id": mid, "channel": chan, "dispatched": dispatched}, 201)
             return
 
@@ -6932,7 +6957,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.7.4 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.5 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
