@@ -43,22 +43,28 @@ Add it to your MCP client config (Antigravity, Claude Code, Cursor, etc.) to giv
 
 ---
 
-## 2. True Parallel Cloud Scouts via Cloudflare Workers AI
+## 2. True Parallel Cloud Scouts, 6-Signal Auto-Dispatch & Flux.1 Studio (Cloudflare Workers AI)
 
-Local Ollama runs one GPU flight at a time under `_OLLAMA_LOCK` to protect your desktop GPU from OOM crashes. To fly fast scout/triage bays in **true parallel** right alongside your local GPU (for free on Cloudflare's `10,000` free daily neurons tier!):
+Local Ollama runs one GPU flight at a time under `_OLLAMA_LOCK` to protect your desktop GPU from OOM crashes. To fly fast scout/triage bays in **true parallel** right alongside your local GPU — and generate editorial header art — on Cloudflare's **`10,000` free daily neurons** tier:
 
-1. Set two environment variables before launching `server.py`:
-   ```powershell
-   $env:CF_ACCOUNT_ID = "your-cloudflare-account-id"
-   $env:CF_API_TOKEN  = "your-cloudflare-workers-ai-token"
-   python server.py --host 127.0.0.1 --port 8350
+1. Create a local `.gitignore`d `.env` file in your Memport folder (never committed to git, never exposed to the browser):
+   ```dotenv
+   CF_ACCOUNT_ID=your-cloudflare-account-id
+   CF_API_TOKEN=your-cloudflare-workers-ai-token
    ```
-2. Watch the top bar flip from `CF: env unset` to a live **`CF: 0/10000n (0%)`** daily neuron gauge (resets `00:00 UTC`).
-3. Open **`🏠 Hangar & Teams`** → load **`Cloudflare Wire Scout`** (or pick any `cf/@cf/...` model in a bay's Floating Palette `❐`):
-   - `cf/@cf/meta/llama-3.1-8b-instruct-fast`
-   - `cf/@cf/qwen/qwen2.5-coder-32b-instruct`
-   - `cf/@cf/mistralai/mistral-small-3.1-24b-instruct`
-4. Cloudflare bays **bypass `_OLLAMA_LOCK`**, flying simultaneously while your local RTX GPU runs heavy writing or analysis!
+   *(You can create a least-privilege token in 30 seconds in Cloudflare Dashboard → **AI → Workers AI → Use REST API → Create a Workers AI API Token**.)*
+2. Click the **`☁ CF:`** pill in the top ATC bar to open the **Cloudflare Workers AI & 6-Signal Auto-Dispatch Control Center**:
+   - Click **`🔄 Reload .env`** (zero server restart needed!) and **`⚡ Test Connection`** for a live radio check.
+   - Monitor the **Daily Free Neuron Fuel Gauge** (`10,000n/day`, resets `00:00 UTC`) and tune your **Failover Soft-Cap %** (default `90%`).
+   - Test any of the **6 curated Workers AI models**: `llama-3.1-8b-instruct-fast`, `llama-3.2-3b-instruct`, `gemma-3-12b-it`, `mistral-small-3.1-24b-instruct`, `qwen2.5-coder-32b-instruct`, and `llama-3.3-70b-instruct-fp8-fast`.
+   - Use the built-in **🎨 Flux.1 Schnell Image Studio** (`@cf/black-forest-labs/flux-1-schnell`) — or check **`cf_image_gen`** in any writer bay's Floating Palette (`❐`) to auto-generate and embed a header illustration at the top of every saved Markdown draft!
+3. **Deterministic 6-Signal Auto-Dispatch** (runs automatically before takeoff and logs `[DISPATCH]` in every bay's Step Trail):
+   1. **Privacy Gate:** Bays marked **`🔒 Local Only`**, holding `repo_scan`, mounted on a **Sealed Cart**, or handling `USER ONLY` / `PII` missions are **hard-locked to your local GPU** (never offloaded to the cloud).
+   2. **Direct Override:** Uncheck **`⚡ Auto-Dispatch`** on a bay (or globally) to pin its exact model.
+   3. **Neuron Guard:** Automatically fails over from Cloudflare back to local Ollama once daily usage crosses your soft-cap (default `90%`).
+   4. **GPU-Busy Parallel Offload:** When your local GPU is busy running a heavy model, eligible `brief` / `standard` / chat flights offload to Cloudflare in **true parallel**!
+   5. **Fuel Weight:** Heavy `feature` / `12k` synthesis stays on your local Heavy GPU unless explicitly assigned to a cloud model.
+   6. **Upgrade-on-Retry:** Retrying with `upgrade_on_retry=true` steps up one aircraft class (`C1 → C2 → C3`).
 
 ---
 
@@ -79,7 +85,7 @@ Because Memport is a clean local HTTP/1.1 API, you can also trigger workflows fr
 
 | Symptom | Quick Fix |
 |---|---|
-| `Ollama HTTP 500: model requires more system memory` | Close heavy background RAM hogs (Docker Desktop / `wsl --shutdown`), set `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0` and restart Ollama, or switch the bay to a smaller VRAM-native model (`qwen2.5:7b` / `qwen3:8b`). |
+| `Ollama HTTP 500: model requires more system memory` | Close heavy background RAM hogs (Docker Desktop / `wsl --shutdown`), set `OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0` and restart Ollama, or switch the bay to a smaller VRAM-native model (`qwen2.5:7b` / `llama3.1:8b`). *(GGUFs that reject Ollama's `think` flag auto-fallback cleanly in v0.7.0!)* |
 | `Ollama HTTP 404: model not found` | Run `ollama pull <model>` or click **`Sync`** and choose an installed model in the bay's Floating Palette (`❐`). |
 | `Permission denied` on older `.cart.npz` files (Windows) | Always start Membot & Memport in a **non-elevated** shell; fix legacy Admin-created carts once in an Admin PowerShell with `icacls "<cartridges_dir>\*" /grant "${env:USERNAME}:(F)" /T`. |
 | `Membraine 8300: offline` | Memport still works cleanly on RSS headlines & `web_search`! Start Membraine on `8300` anytime and click **`Sync`** to re-enable full-article deep-reading. |

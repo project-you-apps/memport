@@ -54,6 +54,7 @@ Every pilot only receives the exact tools checked in its Floating Palette (`❐`
 | `web_search` | Zero-key, zero-CAPTCHA general search (Wikipedia Action Search + HN Algolia) |
 | `paper_search` | Zero-key verified academic literature search (**arXiv Atom API + OpenAlex Works API** with DOIs, arXiv URLs & citation counts) |
 | `repo_scan` | Strictly read-only local repository & git audit confined to the workspace (`git status`/`log`/`diff --stat`, file inventory, and heuristic flagging of `TODO`/stubs, `eval`/`exec`, `shell=True`, bare `except`, unsafe loads, TLS-off, and XSS sinks — with automatic secret-token redaction) |
+| `cf_image_gen` | Auto-generates a crisp editorial header illustration via Cloudflare Workers AI **Flux.1 Schnell** (`@cf/black-forest-labs/flux-1-schnell`) into `drafts/` and embeds it at the top of saved Markdown drafts (skipped automatically on `🔒 Local Only` bays or above your daily neuron cap) |
 | `membraine_read` | Deep-reads full web articles via Membraine `8300` (headless Chromium + prompt-injection scanner) |
 | `hn_comments` | Fetches primary-source Hacker News item & comment threads via Algolia API |
 | `weather` | Zero-key Open-Meteo 7-day forecast lookup (for local/generalist tickets) |

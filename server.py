@@ -28,6 +28,7 @@ v0.2 capabilities:
 from __future__ import annotations
 
 import argparse
+import base64
 from contextlib import contextmanager
 import html
 import http.client
@@ -57,6 +58,41 @@ except ImportError:
 
 
 HERE = Path(__file__).resolve().parent
+
+
+def load_local_env(override: bool = False) -> dict[str, Any]:
+    """Safely load local .env / .env.local files without ever logging or exposing secret values."""
+    loaded_files: list[str] = []
+    loaded_keys: list[str] = []
+    for fname in (".env", ".env.local"):
+        ep = HERE / fname
+        if not ep.exists() or not ep.is_file():
+            continue
+        try:
+            raw = ep.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        loaded_files.append(fname)
+        for line in raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            if s.startswith("export "):
+                s = s[7:].strip()
+            k, v = s.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+                continue
+            if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                v = v[1:-1]
+            if override or not os.environ.get(k):
+                os.environ[k] = v
+                loaded_keys.append(k)
+    return {"files": loaded_files, "keys_count": len(set(loaded_keys))}
+
+
+load_local_env(override=False)
 _HAS_PARENT_CARTS = (HERE.parent / "cartridges").exists()
 TESTBED_DIR = Path(os.environ["MEMPORT_WORKSPACE_DIR"]).resolve() if os.environ.get("MEMPORT_WORKSPACE_DIR") else (HERE.parent if _HAS_PARENT_CARTS else HERE)
 CARTRIDGES_DIR = Path(os.environ["MEMPORT_CARTRIDGES_DIR"]).resolve() if os.environ.get("MEMPORT_CARTRIDGES_DIR") else (HERE.parent / "cartridges" if _HAS_PARENT_CARTS else HERE / "cartridges")
@@ -75,7 +111,7 @@ MCP_PROTOCOL_VERSION = "2025-03-26"
 
 VALID_RESOURCE_SCOPES = ("everyone", "team", "bay", "user")
 VALID_RESOURCE_KINDS = ("url", "file", "dir", "tool", "connector", "note")
-ALL_PILOT_TOOLS = ("rss_wire", "web_search", "paper_search", "repo_scan", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write", "draft_export")
+ALL_PILOT_TOOLS = ("rss_wire", "web_search", "paper_search", "repo_scan", "cf_image_gen", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write", "draft_export")
 DEFAULT_TOOLS_BY_ROLE: dict[str, list[str]] = {
     "researcher": ["rss_wire", "web_search", "paper_search", "membraine_read", "hn_comments", "weather", "resources_read", "membox_read", "membox_write"],
     "analyst": ["resources_read", "membox_read", "membox_write"],
@@ -551,6 +587,12 @@ CREATE TABLE IF NOT EXISTS neuron_usage (
     calls_count INTEGER NOT NULL DEFAULT 0,
     updated_at  TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS kv_settings (
+    k          TEXT PRIMARY KEY,
+    v          TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 CF_MODELS: list[str] = [
@@ -558,8 +600,13 @@ CF_MODELS: list[str] = [
     "cf/@cf/meta/llama-3.2-3b-instruct",
     "cf/@cf/google/gemma-3-12b-it",
     "cf/@cf/mistralai/mistral-small-3.1-24b-instruct",
+    "cf/@cf/qwen/qwen2.5-coder-32b-instruct",
+    "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
 ]
+CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 CF_DAILY_NEURON_LIMIT = 10000
+CF_DEFAULT_OFFLOAD_MODEL = "cf/@cf/meta/llama-3.1-8b-instruct-fast"
+CF_DEFAULT_ANALYST_OFFLOAD = "cf/@cf/mistralai/mistral-small-3.1-24b-instruct"
 
 
 def classify_aircraft(model: str) -> dict[str, str]:
@@ -628,6 +675,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("fuel_preset", "TEXT NOT NULL DEFAULT 'standard'"),
             ("num_predict", "INTEGER NOT NULL DEFAULT 1536"),
             ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("local_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_dispatch", "INTEGER NOT NULL DEFAULT 1"),
         ]
         for col, ddl in migrations:
             if col not in cols:
@@ -646,11 +695,13 @@ def init_db(db_path: Path = DB_PATH) -> None:
             if col not in tcols:
                 conn.execute(f"ALTER TABLE teams ADD COLUMN {col} {ddl}")
 
-        # Forward-migrate hangar table so parked pilots preserve Hold-at-Gate & Auto-Claim safety flags
+        # Forward-migrate hangar table so parked pilots preserve Hold-at-Gate, Auto-Claim & Privacy Gate flags
         hcols = {row[1] for row in conn.execute("PRAGMA table_info(hangar)").fetchall()}
         for col, ddl in (
             ("hold_gate", "INTEGER NOT NULL DEFAULT 0"),
             ("auto_claim", "INTEGER NOT NULL DEFAULT 0"),
+            ("local_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("auto_dispatch", "INTEGER NOT NULL DEFAULT 1"),
         ):
             if col not in hcols:
                 conn.execute(f"ALTER TABLE hangar ADD COLUMN {col} {ddl}")
@@ -677,7 +728,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
         if conn.execute("SELECT COUNT(*) FROM hangar").fetchone()[0] == 0:
             seed_hangar = [
                 ("fact-checker", "Fact Checker", "researcher", "research,verify,general", "newsroom-research", "qwen2.5:14b", "C2 · Heli", "standard", 1536, ["membraine_read", "hn_comments", "resources_read", "membox_read", "membox_write"], "Fast in-VRAM verifier that opens primary sources via Membraine to double-check claims & URLs."),
-                ("portland-scout", "Portland Local Scout", "generalist", "weather,local,general", "bay-portland-scout", "qwen3:8b", "C1 · Cessna", "brief", 640, ["weather", "membraine_read", "resources_read", "membox_read", "membox_write"], "Ultra-fast local scout built for weather checks, quick lookups, and self-claiming general Job Tickets."),
+                ("portland-scout", "Portland Local Scout", "generalist", "weather,local,general", "bay-portland-scout", "qwen2.5:7b", "C1 · Cessna", "brief", 640, ["weather", "membraine_read", "resources_read", "membox_read", "membox_write"], "Ultra-fast local scout built for weather checks, quick lookups, and self-claiming general Job Tickets."),
                 ("copy-editor", "Copy Editor & Masthead", "journalist", "writing,editing,general", "newsroom-drafts", "gemma4:31b", "C3 · Heavy", "feature", 3072, ["resources_read", "membox_read", "membox_write", "draft_export"], "Editorial polisher specializing in headlines, hyperlinks, structure, and publication naming."),
                 ("code-reviewer", "Code & QA Auditor", "analyst", "code,qa,analysis,general", "agent-testbed-qa", "qwen2.5:14b", "C2 · Heli", "standard", 1536, ["resources_read", "membox_read", "membox_write"], "Reviews local workspace files and briefs for bugs, edge cases, and test coverage."),
                 ("cf-fast-scout", "Cloudflare Wire Scout", "researcher", "research,triage,general", "newsroom-research", "cf/@cf/meta/llama-3.1-8b-instruct-fast", "C1 · Cessna", "brief", 640, ["rss_wire", "weather", "resources_read", "membox_read", "membox_write"], "Off-GPU Cloudflare Workers AI scout (bypasses local GPU lock for true parallel flights; requires CF_ACCOUNT_ID + CF_API_TOKEN)."),
@@ -954,13 +1005,14 @@ def call_ollama_pilot(
                 "label": f"Loading {model} & prefilling prompt…",
                 "preview": "",
             })
-        req = urllib.request.Request(
-            f"{ollama_url.rstrip('/')}/api/generate",
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
+        def _stream_once(payload_dict: dict[str, Any]) -> None:
+            nonlocal think_chunks, out_chunks, final_data, last_cb
+            req = urllib.request.Request(
+                f"{ollama_url.rstrip('/')}/api/generate",
+                data=json.dumps(payload_dict).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with _NO_PROXY.open(req, timeout=timeout) as resp:
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", errors="replace").strip()
@@ -1013,13 +1065,35 @@ def call_ollama_pilot(
                     if chunk.get("done"):
                         final_data = chunk
                         break
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+
+        try:
             try:
-                err_body = exc.read().decode("utf-8", errors="replace").strip()
+                _stream_once(body)
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    pass
+                # Auto-fallback for GGUFs / models whose Ollama template rejects `"think": true`
+                if exc.code == 400 and body.get("think") and "does not support thinking" in err_body.lower():
+                    body_nothink = dict(body)
+                    body_nothink.pop("think", None)
+                    text_parts.clear()
+                    think_parts.clear()
+                    think_chunks = 0
+                    out_chunks = 0
+                    final_data = {}
+                    _stream_once(body_nothink)
+                else:
+                    raise RuntimeError(f"Ollama HTTP {exc.code}: {err_body or exc.reason}") from exc
+        except urllib.error.HTTPError as exc2:
+            err_body2 = ""
+            try:
+                err_body2 = exc2.read().decode("utf-8", errors="replace").strip()
             except Exception:
                 pass
-            raise RuntimeError(f"Ollama HTTP {exc.code}: {err_body or exc.reason}") from exc
+            raise RuntimeError(f"Ollama HTTP {exc2.code}: {err_body2 or exc2.reason}") from exc2
         finally:
             _LAST_GPU_DONE = time.monotonic()
 
@@ -1040,19 +1114,77 @@ def cf_configured() -> bool:
     return bool(os.environ.get("CF_ACCOUNT_ID", "").strip() and os.environ.get("CF_API_TOKEN", "").strip())
 
 
+def cf_account_masked() -> str:
+    acct = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    if not acct:
+        return ""
+    if len(acct) >= 10:
+        return f"{acct[:4]}…{acct[-4:]}"
+    return "configured"
+
+
+def get_cf_settings() -> dict[str, Any]:
+    defaults = {
+        "auto_dispatch_enabled": True,
+        "cf_soft_cap_pct": 90,
+        "cf_offload_model": CF_DEFAULT_OFFLOAD_MODEL,
+    }
+    try:
+        with _DB_LOCK, get_db() as conn:
+            rows = conn.execute("SELECT k, v FROM kv_settings WHERE k LIKE 'cf_%' OR k = 'auto_dispatch_enabled'").fetchall()
+        for r in rows:
+            k, v = r["k"], r["v"]
+            if k == "auto_dispatch_enabled":
+                defaults[k] = v.lower() in ("1", "true", "yes", "on")
+            elif k == "cf_soft_cap_pct":
+                try:
+                    defaults[k] = max(20, min(99, int(v)))
+                except ValueError:
+                    pass
+            elif k == "cf_offload_model" and v.strip():
+                defaults[k] = v.strip()
+    except Exception:
+        pass
+    return defaults
+
+
+def save_cf_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        for k in ("auto_dispatch_enabled", "cf_soft_cap_pct", "cf_offload_model"):
+            if k in updates and updates[k] is not None:
+                val = str(updates[k])
+                if k == "auto_dispatch_enabled":
+                    val = "true" if bool(updates[k]) else "false"
+                elif k == "cf_soft_cap_pct":
+                    val = str(max(20, min(99, int(updates[k]))))
+                conn.execute(
+                    "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES (?, ?, ?)",
+                    (k, val, now),
+                )
+        conn.commit()
+    return get_cf_settings()
+
+
 def get_daily_neuron_usage() -> dict[str, Any]:
     day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     with _DB_LOCK, get_db() as conn:
         row = conn.execute("SELECT * FROM neuron_usage WHERE day_utc = ?", (day,)).fetchone()
     used = int(row["neurons_est"]) if row else 0
     calls = int(row["calls_count"]) if row else 0
+    cfg = get_cf_settings()
     return {
         "day_utc": day,
         "used": used,
         "limit": CF_DAILY_NEURON_LIMIT,
         "pct": round(min(100.0, (used / max(1, CF_DAILY_NEURON_LIMIT)) * 100.0), 1),
+        "soft_cap_pct": cfg["cf_soft_cap_pct"],
+        "auto_dispatch_enabled": cfg["auto_dispatch_enabled"],
+        "offload_model": cfg["cf_offload_model"],
         "calls": calls,
         "configured": cf_configured(),
+        "account_masked": cf_account_masked(),
+        "image_model": CF_IMAGE_MODEL,
     }
 
 
@@ -1132,6 +1264,184 @@ def call_cloudflare_pilot(
         "neurons_est": est_neurons,
     }
     return text, "", meta
+
+
+def call_cloudflare_image(
+    prompt: str,
+    *,
+    slug: str = "illustration",
+    steps: int = 4,
+    model: str = CF_IMAGE_MODEL,
+    timeout: int = 90,
+) -> dict[str, Any]:
+    """Generate a crisp editorial illustration via Cloudflare Workers AI (Flux.1 Schnell) into drafts/."""
+    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        raise RuntimeError("Cloudflare Workers AI not configured yet (set CF_ACCOUNT_ID + CF_API_TOKEN in .env).")
+    clean_prompt = re.sub(r"\s+", " ", (prompt or "").strip())[:900]
+    if not clean_prompt:
+        raise RuntimeError("Image prompt is empty.")
+    cf_m = model[3:] if model.startswith("cf/") else model
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{cf_m}"
+    body = {"prompt": clean_prompt, "steps": max(1, min(8, int(steps)))}
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_token}",
+            "User-Agent": "Proto-Memport/0.7",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        raise RuntimeError(f"Cloudflare Image HTTP {exc.code}: {err_body or exc.reason}") from exc
+
+    img_bytes = b""
+    ext = ".png"
+    if "application/json" in ctype or raw[:1] == b"{":
+        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+        b64 = (parsed.get("result") or {}).get("image") or parsed.get("image") or ""
+        if not b64:
+            raise RuntimeError(f"Cloudflare image response missing image payload: {str(parsed)[:240]}")
+        img_bytes = base64.b64decode(b64)
+        if img_bytes[:3] == b"\xff\xd8\xff":
+            ext = ".jpg"
+    else:
+        img_bytes = raw
+        if "jpeg" in ctype or img_bytes[:3] == b"\xff\xd8\xff":
+            ext = ".jpg"
+        elif "webp" in ctype:
+            ext = ".webp"
+
+    if len(img_bytes) < 512:
+        raise RuntimeError(f"Cloudflare returned unexpectedly small image ({len(img_bytes)} bytes).")
+
+    DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", (slug or "img").lower()).strip("-")[:36] or "img"
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    fname = f"img-{stamp}-{safe_slug}{ext}"
+    out_path = DRAFTS_DIR / fname
+    out_path.write_bytes(img_bytes)
+    dt = round(time.monotonic() - t0, 2)
+    est_neurons = 100
+    _record_cf_neurons(est_neurons)
+    return {
+        "ok": True,
+        "filename": fname,
+        "url": f"/drafts/{fname}",
+        "bytes": len(img_bytes),
+        "elapsed_sec": dt,
+        "model": cf_m,
+        "neurons_est": est_neurons,
+        "prompt": clean_prompt,
+    }
+
+
+def resolve_dispatch_model(
+    bay: dict[str, Any],
+    *,
+    bay_tools: list[str],
+    fuel_preset: str,
+    mission: str,
+    is_chat_reply: bool,
+    installed_models: list[str],
+    upgrade_on_retry: bool = False,
+    cart_sealed: bool = False,
+    gpu_busy: bool | None = None,
+    neuron_info: dict[str, Any] | None = None,
+) -> tuple[str, str, bool]:
+    """Deterministic 6-Signal Auto-Dispatch Router (Privacy Gate, Neuron Guard, GPU-Busy Offload, Upgrade-on-Retry)."""
+    assigned = (bay.get("model") or DEFAULT_MODEL).strip()
+    if assigned.startswith("external/"):
+        return assigned, "External harness bay", False
+
+    cfg = get_cf_settings()
+    n_info = neuron_info if neuron_info is not None else get_daily_neuron_usage()
+    cf_ok = bool(n_info.get("configured"))
+    cf_pct = float(n_info.get("pct") or 0.0)
+    soft_cap = int(n_info.get("soft_cap_pct") or cfg.get("cf_soft_cap_pct") or 90)
+    local_only = bool(bay.get("local_only"))
+    bay_auto = bool(bay.get("auto_dispatch", 1))
+    global_auto = bool(cfg.get("auto_dispatch_enabled", True))
+    is_gpu_busy = _OLLAMA_LOCK.locked() if gpu_busy is None else bool(gpu_busy)
+
+    def _pick_local(prefer: tuple[str, ...] = ("qwen2.5:14b", "gemma4:latest", "qwen2.5:7b")) -> str:
+        for m in prefer:
+            if m in installed_models:
+                return m
+        return installed_models[0] if installed_models else DEFAULT_MODEL
+
+    # Signal 1: Hard Privacy Gate (Local-Only / repo_scan / Sealed Cart / PII or USER ONLY prompt)
+    sensitive_mission = bool(re.search(r"\b(user[\s_-]?only|pii|hipaa|confidential|private[\s_-]?key|secret)\b", mission or "", re.I))
+    privacy_locked = local_only or ("repo_scan" in bay_tools) or cart_sealed or sensitive_mission
+    if privacy_locked:
+        if assigned.startswith("cf/"):
+            loc = _pick_local(("qwen2.5:14b", "gemma4:latest", "qwen2.5:7b"))
+            return loc, f"Signal 1 [Privacy Gate]: sensitive/local-only scope locked off cloud → routed to local {loc}", True
+        if upgrade_on_retry:
+            tier = classify_aircraft(assigned)["tier"]
+            if tier == "1":
+                up = _pick_local(("qwen2.5:14b", "gemma4:latest"))
+                return up, f"Signal 6 [Upgrade-on-Retry · Local]: C1 → C2 ({up})", up != assigned
+            if tier == "2":
+                up = _pick_local(("gemma4:latest", "gemma3:27b", "gemma4:31b"))
+                return up, f"Signal 6 [Upgrade-on-Retry · Local]: C2 → C3 ({up})", up != assigned
+        return assigned, "Signal 1 [Privacy Gate]: pinned to local GPU", False
+
+    # Signal 3: Daily Neuron Budget Failover (> soft_cap_pct% -> local Ollama)
+    if assigned.startswith("cf/") and (not cf_ok or cf_pct >= soft_cap):
+        loc = _pick_local(("qwen2.5:14b", "gemma4:latest", "qwen2.5:7b"))
+        why = f"CF neurons at {cf_pct}% >= {soft_cap}% soft cap" if cf_ok else "CF credentials unset"
+        return loc, f"Signal 3 [Neuron Guard]: {why} → failed over to local {loc}", True
+
+    # Signal 6: Upgrade-on-Retry (bump one aircraft class cleanly)
+    if upgrade_on_retry:
+        tier = classify_aircraft(assigned)["tier"]
+        if assigned.startswith("cf/") and cf_ok and cf_pct < soft_cap:
+            if tier == "1":
+                return CF_DEFAULT_ANALYST_OFFLOAD, f"Signal 6 [Upgrade-on-Retry]: C1 → C2 ({CF_DEFAULT_ANALYST_OFFLOAD})", True
+            if tier == "2":
+                return "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast", "Signal 6 [Upgrade-on-Retry]: C2 → C3 (cf/llama-3.3-70b-fp8-fast)", True
+        else:
+            if tier == "1":
+                up = _pick_local(("qwen2.5:14b", "gemma4:latest"))
+                return up, f"Signal 6 [Upgrade-on-Retry]: C1 → C2 ({up})", up != assigned
+            if tier == "2":
+                up = _pick_local(("gemma4:latest", "gemma3:27b", "gemma4:31b"))
+                return up, f"Signal 6 [Upgrade-on-Retry]: C2 → C3 ({up})", up != assigned
+
+    # Signal 2: Explicit Manual Override / Auto-Dispatch Disabled
+    if not global_auto or not bay_auto or assigned.startswith("cf/"):
+        return assigned, "Signal 2 [Direct Assignment]: flying assigned pilot model", False
+
+    # Signal 4 & 5: GPU-Busy Parallel Offload (eligible brief/standard/chat flights offload off-GPU to Cloudflare!)
+    if is_gpu_busy and cf_ok and cf_pct < soft_cap:
+        if is_chat_reply or fuel_preset in ("brief", "standard"):
+            target_cf = (
+                cfg.get("cf_offload_model") or CF_DEFAULT_OFFLOAD_MODEL
+                if (is_chat_reply or fuel_preset == "brief")
+                else CF_DEFAULT_ANALYST_OFFLOAD
+            )
+            return (
+                target_cf,
+                f"Signal 4 [GPU-Busy Parallel Offload]: local RTX GPU busy & CF neurons {cf_pct}%<{soft_cap}% → parallel flight on {target_cf}",
+                True,
+            )
+        return assigned, "Signal 5 [Heavy Synthesis]: feature/deep fuel kept on local Heavy GPU", False
+
+    return assigned, "Signal 5 [Local Primary]: local GPU idle — flying assigned local model", False
 
 
 def post_chat_message(
@@ -2497,6 +2807,7 @@ def _execute_bay_flight(
     num_predict_override: int | None = None,
     team_id: str = "",
     cycle_id: str = "",
+    upgrade_on_retry: bool = False,
 ) -> None:
     t_start = time.monotonic()
     acked_cue_ids: list[int] = []
@@ -2923,6 +3234,25 @@ def _execute_bay_flight(
                 pt = get_bay_tools(dict(prow))
                 peer_lines.append(f"{prow['bay_id']}({prow['role']}): {', '.join(pt)}")
 
+        # Deterministic 6-Signal Auto-Dispatch Router (Privacy Gate, Neuron Guard, GPU-Busy Parallel Offload, Upgrade-on-Retry)
+        cart_disk_meta = list_disk_carts().get(cart_id) or {}
+        installed_models_now = list_ollama_models()
+        eff_model, dispatch_reason, was_rerouted = resolve_dispatch_model(
+            bay,
+            bay_tools=bay_tools,
+            fuel_preset=fuel_preset,
+            mission=mission,
+            is_chat_reply=is_chat_reply,
+            installed_models=installed_models_now,
+            upgrade_on_retry=upgrade_on_retry,
+            cart_sealed=bool(cart_disk_meta.get("sealed")),
+        )
+        if eff_model != model:
+            model = eff_model
+            agent_id = f"{_model_slug(model)}/{bay_id}"
+            update_bay_fields(bay_id, agent_id=agent_id)
+        append_flight_log(bay_id, "DISPATCH", dispatch_reason, level=("INFO" if not was_rerouted else "WARN"))
+
         is_cf = model.startswith("cf/")
         if not is_cf and _OLLAMA_LOCK.locked():
             update_bay_fields(bay_id, status="HOLDING", ticker=f"Holding pattern — waiting for GPU ({model})...")
@@ -3104,8 +3434,28 @@ def _execute_bay_flight(
             else:
                 fname = f"{eff_tid or bay_id}-draft-{stamp}.md"
             draft_path = DRAFTS_DIR / fname
+            hero_md = ""
+            # Optional Flux.1 Schnell editorial header illustration when cf_image_gen is checked on this bay!
+            if "cf_image_gen" in bay_tools and cf_configured() and not bool(bay.get("local_only")):
+                n_now = get_daily_neuron_usage()
+                if float(n_now.get("pct") or 0) < int(n_now.get("soft_cap_pct") or 90):
+                    first_h = next((ln.lstrip("#").strip() for ln in deliverable.splitlines() if ln.strip().startswith("#")), "") or fname
+                    img_prompt = (
+                        f"Clean editorial magazine header illustration for an article titled '{first_h[:140]}'. "
+                        f"Minimalist modern digital art, crisp geometric lighting, no text or watermarks, high aesthetic quality."
+                    )
+                    try:
+                        img_res = call_cloudflare_image(img_prompt, slug=first_h[:28])
+                        hero_md = f"![Editorial illustration: {first_h[:80]}]({img_res['url']})\n\n"
+                        append_flight_log(
+                            bay_id,
+                            "CF_IMAGE_GEN",
+                            f"Generated Flux.1 header {img_res['filename']} ({round(img_res['bytes']/1024, 1)} KB in {img_res['elapsed_sec']}s, ~{img_res['neurons_est']}n)",
+                        )
+                    except Exception as img_exc:
+                        append_flight_log(bay_id, "CF_IMAGE_WARN", f"Header image skipped: {img_exc}", level="WARN")
             draft_path.write_text(
-                f"<!-- Generated by {agent_id} via Proto-Memport ({utc_now()}) -->\n\n{deliverable}\n",
+                f"<!-- Generated by {agent_id} via Proto-Memport ({utc_now()}) -->\n\n{hero_md}{deliverable}\n",
                 encoding="utf-8",
             )
             result_ref = result_ref or f"memport-proto/drafts/{draft_path.name}"
@@ -3500,6 +3850,7 @@ def launch_bay_flight(
     cycle_id: str = "",
     override_hold: bool = False,
     confirm_tower: bool = False,
+    upgrade_on_retry: bool = False,
 ) -> tuple[bool, str]:
     if _is_tower_bay(bay_id) and not confirm_tower:
         return False, f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
@@ -3511,7 +3862,7 @@ def launch_bay_flight(
             return False, f"Bay '{bay_id}' is already IN_FLIGHT."
         t = threading.Thread(
             target=_execute_bay_flight,
-            args=(bay_id, mission, ticket_id, ollama_url, num_predict_override, team_id, cycle_id),
+            args=(bay_id, mission, ticket_id, ollama_url, num_predict_override, team_id, cycle_id, upgrade_on_retry),
             daemon=True,
             name=f"pilot-{bay_id}",
         )
@@ -4379,6 +4730,8 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             "team_id": b.get("team_id", ""),
             "is_tower": is_tower,
             "hold_gate": bool(b.get("hold_gate", 0)),
+            "local_only": bool(b.get("local_only", 0)),
+            "auto_dispatch": bool(b.get("auto_dispatch", 1)),
             "fuel_preset": fp,
             "num_predict": np_tok,
             "aircraft": classify_aircraft(b.get("model", DEFAULT_MODEL)),
@@ -4559,7 +4912,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.6.5",
+        "version": "0.7.0",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -4773,7 +5126,18 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.6.5", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.0", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            return
+
+        if path == "/api/cloudflare/status":
+            self._send_json({
+                "ok": True,
+                "neurons": get_daily_neuron_usage(),
+                "settings": get_cf_settings(),
+                "models": CF_MODELS,
+                "image_model": CF_IMAGE_MODEL,
+                "env_file_present": (HERE / ".env").exists() or (HERE / ".env.local").exists(),
+            })
             return
 
         if path == "/api/chat":
@@ -4961,6 +5325,29 @@ class MemportHandler(BaseHTTPRequestHandler):
                 self._send_json(doc)
                 return
             self._send_json({"drafts": list_draft_files()})
+            return
+
+        m_dimg = re.match(r"^/drafts/([A-Za-z0-9._-]+\.(?:png|jpg|jpeg|webp))$", path, re.I)
+        if m_dimg:
+            fn = Path(m_dimg.group(1)).name
+            fp = (DRAFTS_DIR / fn).resolve()
+            try:
+                fp.relative_to(DRAFTS_DIR.resolve())
+            except ValueError:
+                self._send_json({"error": "Forbidden"}, 403)
+                return
+            if not fp.exists() or not fp.is_file():
+                self._send_json({"error": "Image not found"}, 404)
+                return
+            ext = fp.suffix.lower()
+            ctype = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            raw_img = fp.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(raw_img)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            self.wfile.write(raw_img)
             return
 
         m_feed = re.match(r"^/(?:feed\.xml|feeds/([^/]+)\.xml)$", path)
@@ -5702,7 +6089,64 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "bay_id": bay_id, "slot": slot}, 201)
             return
 
-        # POST /api/bay/<bay_id>/config — update model / fuel / hold_gate / auto_claim / team_id live
+        # POST /api/cloudflare/settings — Update Auto-Dispatch, Neuron Soft-Cap, Offload Model, or hot-reload .env
+        if path == "/api/cloudflare/settings":
+            reloaded = None
+            if body.get("reload_env"):
+                reloaded = load_local_env(override=True)
+            cfg = save_cf_settings(body)
+            self._send_json({
+                "ok": True,
+                "settings": cfg,
+                "neurons": get_daily_neuron_usage(),
+                "reloaded": reloaded,
+            })
+            return
+
+        # POST /api/cloudflare/test — Live Workers AI connectivity & latency test (never exposes token!)
+        if path == "/api/cloudflare/test":
+            load_local_env(override=False)
+            test_model = str(body.get("model") or CF_DEFAULT_OFFLOAD_MODEL).strip()
+            if not test_model.startswith("cf/"):
+                test_model = "cf/" + test_model
+            try:
+                reply, _, meta = call_cloudflare_pilot(
+                    "Reply in 8 words or fewer confirming Cloudflare Workers AI is online for Memport ATC.",
+                    model=test_model,
+                    system="You are a concise aviation radio check responder.",
+                    num_predict=48,
+                    timeout=35,
+                )
+                self._send_json({
+                    "ok": True,
+                    "model": test_model,
+                    "reply": reply,
+                    "elapsed_sec": meta.get("elapsed_sec"),
+                    "neurons_est": meta.get("neurons_est"),
+                    "neurons": get_daily_neuron_usage(),
+                })
+            except Exception as exc:
+                self._send_json({"ok": False, "model": test_model, "error": str(exc)}, 502)
+            return
+
+        # POST /api/cloudflare/imagine — Generate a Flux.1 Schnell illustration directly into drafts/
+        if path == "/api/cloudflare/imagine":
+            load_local_env(override=False)
+            prompt_txt = str(body.get("prompt") or "").strip()
+            slug = str(body.get("slug") or "studio").strip()
+            steps = int(body.get("steps") or 4)
+            if not prompt_txt:
+                self._send_json({"error": "prompt is required"}, 400)
+                return
+            try:
+                res = call_cloudflare_image(prompt_txt, slug=slug, steps=steps)
+                res["neurons"] = get_daily_neuron_usage()
+                self._send_json(res, 201)
+            except Exception as exc:
+                self._send_json({"ok": False, "error": str(exc)}, 502)
+            return
+
+        # POST /api/bay/<bay_id>/config — update model / fuel / hold_gate / auto_claim / local_only / auto_dispatch live
         m_cfg = re.match(r"^/api/bay/([^/]+)/config$", path)
         if m_cfg:
             bay_id = urllib.parse.unquote(m_cfg.group(1))
@@ -5724,6 +6168,10 @@ class MemportHandler(BaseHTTPRequestHandler):
                 updates["auto_claim"] = 1 if body["auto_claim"] else 0
             if "hold_gate" in body:
                 updates["hold_gate"] = 1 if body["hold_gate"] else 0
+            if "local_only" in body:
+                updates["local_only"] = 1 if body["local_only"] else 0
+            if "auto_dispatch" in body:
+                updates["auto_dispatch"] = 1 if body["auto_dispatch"] else 0
             if "fuel_preset" in body or "num_predict" in body:
                 fp, np_tok = resolve_fuel_tokens(body.get("fuel_preset"), body.get("num_predict"))
                 updates["fuel_preset"] = fp
@@ -5771,6 +6219,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                 num_predict_override=np_ov,
                 override_hold=bool(body.get("override_hold", False)),
                 confirm_tower=confirm_tower,
+                upgrade_on_retry=bool(body.get("upgrade_on_retry", False)),
             )
             self._send_json({"ok": ok, "bay_id": bay_id, "message": msg}, 202 if ok else 409)
             return
@@ -6063,7 +6512,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.5 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.0 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

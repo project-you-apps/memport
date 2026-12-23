@@ -585,6 +585,7 @@
     .draft-body code { background: #182336; padding: 1px 4px; border-radius: 4px; font-family: var(--mono); font-size: 12px; }
     .draft-body pre { background: #0a101b; border: 1px solid var(--border); padding: 10px; border-radius: 6px; overflow-x: auto; }
     .draft-body a { color: var(--cyan); }
+    .draft-body img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); margin: 8px 0 14px; display: block; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
     .empty { color: var(--muted); text-align: center; padding: 26px 14px; font-style: italic; }
 
     .toast {
@@ -1043,7 +1044,7 @@
   <header>
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>MEMPORT v0.6 <small>// AGENTIC OS OVERLAY · BLUEPRINTS · WHY NOTES · STREAMING · MCP</small></span>
+      <span>MEMPORT v0.7 <small>// AGENTIC OS OVERLAY · CLOUDFLARE HYBRID · TEAM HANGARS · STREAMING · MCP</small></span>
     </div>
     <div class="hdr-right">
       <button id="viewModeBtn" class="btn-xs" title="Toggle between Flight Deck (full ATC telemetry) and Desk View (calm Apple-meets-Tufte studio preview)">🖥 Desk View</button>
@@ -1056,7 +1057,7 @@
       <span id="gpuPill" class="pill ok" title="Single-GPU inference queue lock status for local Ollama models">GPU: IDLE</span>
       <span id="membotPill" class="pill" title="Connection status to local Membot MCP persistent memory server on port 8250">Membot 8250: …</span>
       <span id="membrainePill" class="pill" title="Connection status to local Membraine headless-Chromium web reader on port 8300">Membraine 8300: …</span>
-      <span id="cfPill" class="pill" title="Cloudflare Workers AI daily free neuron gauge (set CF_ACCOUNT_ID + CF_API_TOKEN env vars to enable parallel off-GPU scouts)">CF: ready</span>
+      <span id="cfPill" class="pill" style="cursor:pointer" title="Click to open Cloudflare Workers AI Control Center (Test Connection, 6-Signal Auto-Dispatch, Neuron Guard &amp; Flux.1 Image Studio)">☁ CF: ready</span>
       <span id="flightCountPill" class="pill live" title="Active worker bays out of 10 tarmac slots">0 bays</span>
       <span id="clockPill" class="pill" title="Local tower wall clock">--:--:--</span>
       <button id="helpBtn" class="btn-xs btn-encourage" title="Open searchable Memport Flight Manual, Glossary, and Interactive Tour">? Help</button>
@@ -1374,6 +1375,24 @@
       <div class="modal-ftr">
         <span style="font-size:11px;color:var(--muted);margin-right:auto">Store unlimited waiting teams &amp; pilots in the Hangar; swap up to 10 active bays onto the tarmac.</span>
         <button id="hangarModalDoneBtn" class="btn-xs btn-primary">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CLOUDFLARE WORKERS AI & HYBRID AUTO-DISPATCH CONTROL CENTER MODAL (v0.7) -->
+  <div id="cfModalBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
+    <div class="modal-card" style="width:min(740px,96vw);border-color:#f97316;box-shadow:0 18px 48px rgba(0,0,0,.7),0 0 24px rgba(249,115,22,.2)">
+      <div class="modal-hdr" style="color:#ffedd5">
+        <span>☁ Cloudflare Workers AI &amp; 6-Signal Auto-Dispatch</span>
+        <div style="display:flex;gap:6px">
+          <button id="cfReloadEnvBtn" class="btn-xs" title="Hot-reload CF_ACCOUNT_ID &amp; CF_API_TOKEN from local .env without restarting Memport">🔄 Reload .env</button>
+          <button id="cfModalCloseBtn" class="btn-xs">✕ Close</button>
+        </div>
+      </div>
+      <div id="cfModalBody" class="modal-body"></div>
+      <div class="modal-ftr">
+        <span style="font-size:11px;color:var(--muted);margin-right:auto">Credentials stay strictly in your local <code>.gitignore</code>d <code>.env</code> — never printed or sent to the browser.</span>
+        <button id="cfModalDoneBtn" class="btn-xs btn-primary">Done</button>
       </div>
     </div>
   </div>
@@ -2995,7 +3014,7 @@
           `<div class="fp-log-line"><b>[${esc(lg.phase)}]</b> ${esc(lg.message)} <span style="color:var(--muted)">(${esc((lg.created_at||'').slice(11,19))}Z)</span></div>`
         ).join('') || '<div style="color:var(--muted);font-size:11px;font-style:italic">No local flights logged yet — hit [Take Off] to launch.</div>';
 
-        const allTools = state.data?.all_pilot_tools || ['rss_wire', 'web_search', 'paper_search', 'repo_scan', 'membraine_read', 'hn_comments', 'weather', 'resources_read', 'membox_read', 'membox_write', 'draft_export'];
+        const allTools = state.data?.all_pilot_tools || ['rss_wire', 'web_search', 'paper_search', 'repo_scan', 'cf_image_gen', 'membraine_read', 'hn_comments', 'weather', 'resources_read', 'membox_read', 'membox_write', 'draft_export'];
         const curTools = new Set(b.tools || []);
         const toolsChecks = allTools.map(tk =>
           `<label style="font-family:var(--mono);font-size:10px;display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:4px;border:1px solid var(--border);background:#0c1322;cursor:pointer">
@@ -3020,12 +3039,18 @@
               ${fuelOptionsHtml(b.fuel_preset)}
             </select>
           </div>
-          <div class="form-row" style="justify-content:space-between">
+          <div class="form-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
             <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px">
               <input type="checkbox" data-fp-auto="${esc(bid)}" ${b.auto_claim ? 'checked' : ''} /> Auto-Claim Tickets
             </label>
             <label style="font-size:11px;color:var(--amber);display:flex;align-items:center;gap:4px">
               <input type="checkbox" data-fp-gate="${esc(bid)}" ${b.hold_gate ? 'checked' : ''} /> Hold at Gate
+            </label>
+            <label style="font-size:11px;color:#fca5a5;display:flex;align-items:center;gap:4px" title="Privacy Gate: hard-lock this bay to your local GPU (never offloaded to Cloudflare Workers AI)">
+              <input type="checkbox" data-fp-localonly="${esc(bid)}" ${b.local_only ? 'checked' : ''} /> 🔒 Local Only
+            </label>
+            <label style="font-size:11px;color:var(--cyan);display:flex;align-items:center;gap:4px" title="Allow 6-Signal Auto-Dispatch to offload brief/standard flights to Cloudflare when your local GPU is busy">
+              <input type="checkbox" data-fp-autodisp="${esc(bid)}" ${b.auto_dispatch !== false ? 'checked' : ''} /> ⚡ Auto-Dispatch
             </label>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:4px;padding:4px 0" title="Explicit Tool Allowlist for this bay">${toolsChecks}</div>
@@ -3065,6 +3090,10 @@
         chkA.onchange = () => updateBayConfig(bid, { auto_claim: chkA.checked });
         const chkG = el.querySelector('[data-fp-gate]');
         chkG.onchange = () => updateBayConfig(bid, { hold_gate: chkG.checked });
+        const chkL = el.querySelector('[data-fp-localonly]');
+        if (chkL) chkL.onchange = () => updateBayConfig(bid, { local_only: chkL.checked });
+        const chkD = el.querySelector('[data-fp-autodisp]');
+        if (chkD) chkD.onchange = () => updateBayConfig(bid, { auto_dispatch: chkD.checked });
         el.querySelectorAll('input[data-fp-tool]').forEach(tc => {
           tc.onchange = () => {
             const nextTools = [...el.querySelectorAll('input[data-fp-tool]:checked')].map(x => x.dataset.fpTool);
@@ -3838,8 +3867,10 @@
         const cfP = $('cfPill');
         if (cfP && data.cf_neurons) {
           const cf = data.cf_neurons;
-          cfP.textContent = cf.configured ? `CF: ${cf.used}/${cf.limit}n (${cf.pct}%)` : 'CF: env unset';
-          cfP.className = cf.configured ? (cf.pct > 85 ? 'pill busy' : 'pill ok') : 'pill';
+          const cap = cf.soft_cap_pct || 90;
+          const autoTag = cf.auto_dispatch_enabled ? ' ⚡' : '';
+          cfP.textContent = cf.configured ? `☁ CF: ${cf.used}/${cf.limit}n (${cf.pct}%)${autoTag}` : '☁ CF: setup';
+          cfP.className = cf.configured ? (cf.pct >= cap ? 'pill err' : (cf.pct > 75 ? 'pill busy' : 'pill ok')) : 'pill';
         }
         const sb = $('schedulesBtn');
         if (sb && Array.isArray(data.schedules)) {
@@ -3972,6 +4003,169 @@
       $('msgText').focus();
       toast(`Ready to revise ${fname} — type your editorial note & click Transmit!`);
     };
+
+    async function openCloudflareModal() {
+      const st = await api('/api/cloudflare/status');
+      const n = st.neurons || {};
+      const cfg = st.settings || {};
+      const models = st.models || [];
+      const pct = Number(n.pct || 0);
+      const softCap = Number(cfg.cf_soft_cap_pct || 90);
+      const barColor = pct >= softCap ? 'var(--red)' : (pct >= 70 ? 'var(--amber)' : 'var(--green)');
+
+      $('cfModalBody').innerHTML = `
+        <div class="card-item" style="padding:10px 12px;margin-bottom:10px;border-color:${n.configured ? 'rgba(52,211,153,.45)' : 'rgba(251,191,36,.45)'}">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <b style="font-size:13px">${n.configured ? '🟢 Cloudflare Workers AI Connected' : '🟡 Cloudflare Credentials Not Loaded Yet'}</b>
+            ${n.account_masked ? `<span class="tag" style="color:var(--cyan)">acct: ${esc(n.account_masked)}</span>` : ''}
+            ${n.configured ? `<span class="tag" style="color:var(--green)">token: ✓ loaded</span>` : `<span class="tag" style="color:var(--amber)">add CF_ACCOUNT_ID + CF_API_TOKEN to .env</span>`}
+            <button id="cfPingBtn" class="btn-xs btn-takeoff" style="margin-left:auto" ${n.configured ? '' : 'disabled'}>⚡ Test Connection</button>
+          </div>
+          <div id="cfPingOut" style="font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:6px">
+            ${n.configured ? 'Click Test Connection for a live radio check against Cloudflare Workers AI.' : 'Create memport-proto/.env with CF_ACCOUNT_ID & CF_API_TOKEN, then click 🔄 Reload .env above.'}
+          </div>
+        </div>
+
+        <div class="card-item" style="padding:10px 12px;margin-bottom:10px">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+            <b>⚡ Daily Free Neuron Fuel Gauge &amp; 6-Signal Auto-Dispatch</b>
+            <span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:${barColor}"><b>${n.used || 0} / ${n.limit || 10000}n</b> (${pct}% · ${n.calls || 0} calls · resets 00:00 UTC)</span>
+          </div>
+          <div style="height:8px;border-radius:999px;background:#0b1220;border:1px solid var(--border);overflow:hidden;margin-bottom:9px">
+            <div style="height:100%;width:${Math.min(100, pct)}%;background:${barColor};transition:width .3s"></div>
+          </div>
+          <div class="form-row" style="gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:7px">
+            <label style="font-size:11.5px;display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+              <input id="cfAutoDispChk" type="checkbox" ${cfg.auto_dispatch_enabled ? 'checked' : ''} />
+              <b>Enable 6-Signal Auto-Dispatch</b> (parallel GPU-busy offload + Neuron Guard)
+            </label>
+          </div>
+          <div class="form-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:7px">
+            <span style="font-size:11px;color:var(--muted)">Default Offload Model:</span>
+            <select id="cfOffloadSel" class="grow" style="font-family:var(--mono);font-size:11px">
+              ${models.map(m => `<option value="${esc(m)}" ${cfg.cf_offload_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            </select>
+            <span style="font-size:11px;color:var(--muted)">Failover Cap:</span>
+            <input id="cfCapInp" type="number" min="20" max="99" value="${softCap}" style="width:58px;font-family:var(--mono);font-size:11px;padding:3px 6px" />
+            <span style="font-size:11px;color:var(--muted)">%</span>
+            <button id="cfSaveCfgBtn" class="btn-xs btn-primary">Save</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--muted);line-height:1.45">
+            <b>6 Signals:</b> (1) <b>Privacy Gate</b> locks <code>🔒 Local Only</code>, <code>repo_scan</code> &amp; Sealed Carts to local GPU ·
+            (2) <b>Direct Override</b> honors pinned models ·
+            (3) <b>Neuron Guard</b> fails over to Ollama above cap ·
+            (4) <b>GPU-Busy Offload</b> runs brief/standard flights in parallel on CF ·
+            (5) <b>Fuel Weight</b> keeps heavy synthesis local ·
+            (6) <b>Upgrade-on-Retry</b> bumps C1→C2→C3.
+          </div>
+        </div>
+
+        <div class="card-item" style="padding:10px 12px;margin-bottom:10px">
+          <div style="font-size:11.5px;font-weight:700;color:var(--cyan);margin-bottom:6px">✈ Workers AI Fleet Catalog (Zero-VRAM Parallel Models)</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:6px">
+            ${models.map(m => `
+              <div style="display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:#0c1322">
+                <span style="font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(m)}">${esc(m.replace('cf/@cf/', ''))}</span>
+                <button class="btn-xs" style="margin-left:auto" data-cftest="${esc(m)}" ${n.configured ? '' : 'disabled'}>Test</button>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="card-item" style="padding:10px 12px;border-color:rgba(167,139,250,.4)">
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
+            <b style="font-size:12px;color:#e9d5ff">🎨 Flux.1 Schnell Image Studio</b>
+            <span class="tag" style="color:#e9d5ff">${esc(st.image_model || '@cf/black-forest-labs/flux-1-schnell')}</span>
+            <span style="font-size:10.5px;color:var(--muted);margin-left:auto">Check <code>cf_image_gen</code> on any writer bay to auto-illustrate drafts!</span>
+          </div>
+          <div class="form-row" style="gap:6px">
+            <input id="cfImgPrompt" type="text" class="grow" placeholder="Describe an editorial illustration (e.g., Retro-futuristic air traffic control tower for AI spacecraft, clean editorial art)…" />
+            <button id="cfImgBtn" class="btn-xs btn-takeoff" ${n.configured ? '' : 'disabled'}>🎨 Generate (~100n)</button>
+          </div>
+          <div id="cfImgOut" style="margin-top:8px"></div>
+        </div>
+      `;
+
+      const runPing = async (mdl, btnEl) => {
+        const outEl = $('cfPingOut');
+        if (btnEl) { btnEl.disabled = true; btnEl.textContent = 'Pinging…'; }
+        outEl.style.color = 'var(--amber)';
+        outEl.textContent = `Testing ${mdl}…`;
+        const r = await api('/api/cloudflare/test', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ model: mdl }),
+        });
+        if (r.ok) {
+          outEl.style.color = 'var(--green)';
+          outEl.textContent = `✓ ${r.model} responded in ${r.elapsed_sec}s (~${r.neurons_est}n): "${r.reply}"`;
+          toast(`☁ Cloudflare OK (${r.elapsed_sec}s)`);
+          await refreshState();
+        } else {
+          outEl.style.color = 'var(--red)';
+          outEl.textContent = `✗ ${r.error || 'Connection failed'}`;
+          toast('Cloudflare test failed');
+        }
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = btnEl.id === 'cfPingBtn' ? '⚡ Test Connection' : 'Test'; }
+      };
+
+      const pingBtn = $('cfPingBtn');
+      if (pingBtn) pingBtn.onclick = () => runPing($('cfOffloadSel')?.value || models[0], pingBtn);
+      $('cfModalBody').querySelectorAll('button[data-cftest]').forEach(b => {
+        b.onclick = () => runPing(b.dataset.cftest, b);
+      });
+      const saveBtn = $('cfSaveCfgBtn');
+      if (saveBtn) saveBtn.onclick = async () => {
+        const r = await api('/api/cloudflare/settings', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({
+            auto_dispatch_enabled: $('cfAutoDispChk').checked,
+            cf_soft_cap_pct: Number($('cfCapInp').value || 90),
+            cf_offload_model: $('cfOffloadSel').value,
+          }),
+        });
+        if (r.ok) { toast('Saved Cloudflare Auto-Dispatch settings!'); await refreshState(); await openCloudflareModal(); }
+      };
+      const imgBtn = $('cfImgBtn');
+      if (imgBtn) imgBtn.onclick = async () => {
+        const p = ($('cfImgPrompt').value || '').trim();
+        if (!p) return toast('Enter an image prompt first');
+        imgBtn.disabled = true;
+        imgBtn.textContent = 'Generating…';
+        $('cfImgOut').innerHTML = `<div style="font-size:11px;color:var(--amber)">🎨 Generating via Flux.1 Schnell (~3–6s)…</div>`;
+        const r = await api('/api/cloudflare/imagine', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ prompt: p, slug: 'studio' }),
+        });
+        imgBtn.disabled = false;
+        imgBtn.textContent = '🎨 Generate (~100n)';
+        if (r.ok) {
+          $('cfImgOut').innerHTML = `
+            <div style="font-size:11px;color:var(--green);margin-bottom:6px">✓ Saved <code>${esc(r.filename)}</code> (${(r.bytes/1024).toFixed(1)} KB in ${r.elapsed_sec}s · ~${r.neurons_est}n)</div>
+            <img src="${esc(r.url)}" alt="Flux.1 generated illustration" style="max-width:100%;max-height:300px;border-radius:8px;border:1px solid var(--border)" />
+          `;
+          toast(`🎨 Generated ${r.filename}!`);
+          await refreshState();
+        } else {
+          $('cfImgOut').innerHTML = `<div style="font-size:11px;color:var(--red)">✗ ${esc(r.error || 'Image generation failed')}</div>`;
+        }
+      };
+
+      $('cfModalBackdrop').classList.add('open');
+    }
+
+    $('cfPill').onclick = openCloudflareModal;
+    $('cfReloadEnvBtn').onclick = async () => {
+      const r = await api('/api/cloudflare/settings', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ reload_env: true }) });
+      toast(r.ok ? `Reloaded .env (${r.neurons?.configured ? 'Cloudflare ready!' : 'CF keys still unset'})` : 'Reload failed');
+      await refreshState();
+      await openCloudflareModal();
+    };
+    $('cfModalCloseBtn').onclick = () => $('cfModalBackdrop').classList.remove('open');
+    $('cfModalDoneBtn').onclick = () => $('cfModalBackdrop').classList.remove('open');
+    $('cfModalBackdrop').onclick = (e) => { if (e.target === $('cfModalBackdrop')) $('cfModalBackdrop').classList.remove('open'); };
 
     $('hangarBtn').onclick = () => openHangarModal('team-hangar');
     $('hangarTabTeamHangar').onclick = () => openHangarModal('team-hangar');

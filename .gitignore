@@ -5,9 +5,13 @@ memport_bus.db-*
 *.db-wal
 *.db-shm
 
-# Generated drafts & local email HTML exports
+# Generated drafts, Flux illustrations & local email HTML exports
 drafts/*.md
 drafts/*.html
+drafts/*.png
+drafts/*.jpg
+drafts/*.jpeg
+drafts/*.webp
 *.email.html
 
 # Local Membot cartridges & journals
