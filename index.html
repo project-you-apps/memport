@@ -4061,21 +4061,34 @@
         </div>
 
         <div class="card-item" style="padding:10px 12px;margin-bottom:10px">
-          <div style="font-size:11.5px;font-weight:700;color:var(--cyan);margin-bottom:6px">✈ Workers AI Fleet Catalog (Zero-VRAM Parallel Models)</div>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:6px">
-            ${models.map(m => `
-              <div style="display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:#0c1322">
-                <span style="font-family:var(--mono);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(m)}">${esc(m.replace('cf/@cf/', ''))}</span>
-                <button class="btn-xs" style="margin-left:auto" data-cftest="${esc(m)}" ${n.configured ? '' : 'disabled'}>Test</button>
-              </div>
-            `).join('')}
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap">
+            <b style="font-size:12px;color:var(--cyan)">✈ Live Cloudflare Workers AI Catalog</b>
+            <span id="cfCatCount" class="tag" style="color:var(--muted)">loading…</span>
+            <select id="cfCatTask" style="font-size:10.5px;padding:2px 6px">
+              <option value="Text Generation" selected>Text Generation</option>
+              <option value="Text-to-Image">Text-to-Image</option>
+              <option value="all">All Tasks</option>
+            </select>
+            <input id="cfCatSearch" type="text" class="grow" placeholder="Filter live models (gemma-4, deepseek, qwen, gpt-oss, flux)…" style="font-size:11px;padding:3px 7px;min-width:170px" />
+            <button id="cfCatRefreshBtn" class="btn-xs" title="Fetch fresh live model catalog directly from your Cloudflare account">🔄 Refresh</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--muted);margin-bottom:6px">
+            <b>Active in Bay Dropdowns (${models.length}):</b>
+            ${models.map(m => `<span class="tag" style="font-size:9.5px;margin-right:3px;color:var(--cyan)">${esc(m.replace('cf/@cf/', ''))}</span>`).join('')}
+          </div>
+          <div id="cfCatList" style="max-height:220px;overflow-y:auto;display:flex;flex-direction:column;gap:5px">
+            <div style="font-size:11px;color:var(--muted)">Querying live Cloudflare Workers AI catalog…</div>
           </div>
         </div>
 
         <div class="card-item" style="padding:10px 12px;border-color:rgba(167,139,250,.4)">
-          <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
-            <b style="font-size:12px;color:#e9d5ff">🎨 Flux.1 Schnell Image Studio</b>
-            <span class="tag" style="color:#e9d5ff">${esc(st.image_model || '@cf/black-forest-labs/flux-1-schnell')}</span>
+          <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap">
+            <b style="font-size:12px;color:#e9d5ff">🎨 Flux Image Studio</b>
+            <select id="cfImgModelSel" style="font-family:var(--mono);font-size:10.5px;padding:2px 6px">
+              ${(st.image_models || [st.image_model || '@cf/black-forest-labs/flux-1-schnell']).map(im =>
+                `<option value="${esc(im)}" ${im === st.image_model ? 'selected' : ''}>${esc(im.replace('@cf/', ''))}</option>`
+              ).join('')}
+            </select>
             <span style="font-size:10.5px;color:var(--muted);margin-left:auto">Check <code>cf_image_gen</code> on any writer bay to auto-illustrate drafts!</span>
           </div>
           <div class="form-row" style="gap:6px">
@@ -4109,11 +4122,104 @@
         if (btnEl) { btnEl.disabled = false; btnEl.textContent = btnEl.id === 'cfPingBtn' ? '⚡ Test Connection' : 'Test'; }
       };
 
+      let liveCatalogItems = [];
+      const renderLiveCatalog = () => {
+        const listEl = $('cfCatList');
+        if (!listEl) return;
+        const q = ($('cfCatSearch')?.value || '').trim().toLowerCase();
+        const tf = $('cfCatTask')?.value || 'Text Generation';
+        const filtered = liveCatalogItems.filter(it => {
+          if (tf !== 'all' && it.task !== tf) return false;
+          if (!q) return true;
+          return (it.name + ' ' + it.description + ' ' + it.task).toLowerCase().includes(q);
+        });
+        const cntEl = $('cfCatCount');
+        if (cntEl) cntEl.textContent = `${filtered.length} shown · ${liveCatalogItems.length} live`;
+        if (!filtered.length) {
+          listEl.innerHTML = `<div style="font-size:11px;color:var(--muted);padding:6px">No live models match that filter.</div>`;
+          return;
+        }
+        const pinnedSet = new Set(state.data?.cf_models || models);
+        listEl.innerHTML = filtered.slice(0, 60).map(it => {
+          const isImg = it.task !== 'Text Generation';
+          const isPinned = pinnedSet.has(it.full_id);
+          return `
+            <div style="display:flex;align-items:center;gap:6px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:#0c1322">
+              <div style="min-width:0;flex:1">
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                  <span style="font-family:var(--mono);font-size:10.5px;color:#e0f2fe">${esc(it.name)}</span>
+                  <span class="tag" style="font-size:9px">${esc(it.aircraft || it.task)}</span>
+                  ${it.created_at ? `<span style="font-family:var(--mono);font-size:9px;color:var(--muted)">${esc(it.created_at)}</span>` : ''}
+                </div>
+                ${it.description ? `<div style="font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="${esc(it.description)}">${esc(it.description)}</div>` : ''}
+              </div>
+              ${isImg
+                ? `<button class="btn-xs" data-cfuseimg="${esc(it.name)}">Use in Studio</button>`
+                : `<button class="btn-xs" data-cftest="${esc(it.full_id)}" ${n.configured ? '' : 'disabled'}>Test</button>
+                   <button class="btn-xs ${isPinned ? 'btn-encourage' : ''}" data-cfpin="${esc(it.full_id)}" data-pinned="${isPinned ? '1' : '0'}" title="${isPinned ? 'Unpin from bay model dropdowns' : 'Pin into every bay model dropdown!'}">${isPinned ? '✓ Pinned' : '📌 Pin'}</button>`
+              }
+            </div>
+          `;
+        }).join('');
+        listEl.querySelectorAll('button[data-cftest]').forEach(b => {
+          b.onclick = () => runPing(b.dataset.cftest, b);
+        });
+        listEl.querySelectorAll('button[data-cfuseimg]').forEach(b => {
+          b.onclick = () => {
+            const sel = $('cfImgModelSel');
+            if (sel) {
+              if (![...sel.options].some(o => o.value === b.dataset.cfuseimg)) {
+                const opt = document.createElement('option');
+                opt.value = b.dataset.cfuseimg;
+                opt.textContent = b.dataset.cfuseimg.replace('@cf/', '');
+                sel.appendChild(opt);
+              }
+              sel.value = b.dataset.cfuseimg;
+              toast(`🎨 Flux Studio model → ${b.dataset.cfuseimg}`);
+            }
+          };
+        });
+        listEl.querySelectorAll('button[data-cfpin]').forEach(b => {
+          b.onclick = async () => {
+            const wantPin = b.dataset.pinned !== '1';
+            const r = await api('/api/cloudflare/pin', {
+              method: 'POST',
+              headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({ model: b.dataset.cfpin, pinned: wantPin }),
+            });
+            if (r.ok) {
+              toast(wantPin ? `📌 Pinned ${b.dataset.cfpin} to all bay dropdowns!` : `Unpinned ${b.dataset.cfpin}`);
+              await refreshState();
+              renderLiveCatalog();
+            }
+          };
+        });
+      };
+
+      const loadLiveCatalog = async (forceRefresh = false) => {
+        if (!n.configured) {
+          if ($('cfCatCount')) $('cfCatCount').textContent = 'configure .env first';
+          if ($('cfCatList')) $('cfCatList').innerHTML = `<div style="font-size:11px;color:var(--muted)">Add CF_ACCOUNT_ID &amp; CF_API_TOKEN to <code>.env</code> to browse live Cloudflare models.</div>`;
+          return;
+        }
+        if ($('cfCatCount')) $('cfCatCount').textContent = 'fetching…';
+        const r = await api(`/api/cloudflare/catalog${forceRefresh ? '?refresh=1' : ''}`);
+        if (r.ok && Array.isArray(r.items)) {
+          liveCatalogItems = r.items;
+          renderLiveCatalog();
+        } else {
+          if ($('cfCatCount')) $('cfCatCount').textContent = 'error';
+          if ($('cfCatList')) $('cfCatList').innerHTML = `<div style="font-size:11px;color:var(--red)">${esc(r.error || 'Could not load live catalog')}</div>`;
+        }
+      };
+
+      if ($('cfCatSearch')) $('cfCatSearch').oninput = renderLiveCatalog;
+      if ($('cfCatTask')) $('cfCatTask').onchange = renderLiveCatalog;
+      if ($('cfCatRefreshBtn')) $('cfCatRefreshBtn').onclick = () => loadLiveCatalog(true);
+      loadLiveCatalog(false);
+
       const pingBtn = $('cfPingBtn');
       if (pingBtn) pingBtn.onclick = () => runPing($('cfOffloadSel')?.value || models[0], pingBtn);
-      $('cfModalBody').querySelectorAll('button[data-cftest]').forEach(b => {
-        b.onclick = () => runPing(b.dataset.cftest, b);
-      });
       const saveBtn = $('cfSaveCfgBtn');
       if (saveBtn) saveBtn.onclick = async () => {
         const r = await api('/api/cloudflare/settings', {
@@ -4131,20 +4237,21 @@
       if (imgBtn) imgBtn.onclick = async () => {
         const p = ($('cfImgPrompt').value || '').trim();
         if (!p) return toast('Enter an image prompt first');
+        const chosenImgModel = $('cfImgModelSel')?.value || st.image_model || '@cf/black-forest-labs/flux-1-schnell';
         imgBtn.disabled = true;
         imgBtn.textContent = 'Generating…';
-        $('cfImgOut').innerHTML = `<div style="font-size:11px;color:var(--amber)">🎨 Generating via Flux.1 Schnell (~3–6s)…</div>`;
+        $('cfImgOut').innerHTML = `<div style="font-size:11px;color:var(--amber)">🎨 Generating via ${esc(chosenImgModel.replace('@cf/', ''))} (~3–6s)…</div>`;
         const r = await api('/api/cloudflare/imagine', {
           method: 'POST',
           headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({ prompt: p, slug: 'studio' }),
+          body: JSON.stringify({ prompt: p, slug: 'studio', model: chosenImgModel }),
         });
         imgBtn.disabled = false;
         imgBtn.textContent = '🎨 Generate (~100n)';
         if (r.ok) {
           $('cfImgOut').innerHTML = `
             <div style="font-size:11px;color:var(--green);margin-bottom:6px">✓ Saved <code>${esc(r.filename)}</code> (${(r.bytes/1024).toFixed(1)} KB in ${r.elapsed_sec}s · ~${r.neurons_est}n)</div>
-            <img src="${esc(r.url)}" alt="Flux.1 generated illustration" style="max-width:100%;max-height:300px;border-radius:8px;border:1px solid var(--border)" />
+            <img src="${esc(r.url)}" alt="Flux generated illustration" style="max-width:100%;max-height:300px;border-radius:8px;border:1px solid var(--border)" />
           `;
           toast(`🎨 Generated ${r.filename}!`);
           await refreshState();

@@ -597,16 +597,27 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 
 CF_MODELS: list[str] = [
     "cf/@cf/meta/llama-3.1-8b-instruct-fast",
-    "cf/@cf/meta/llama-3.2-3b-instruct",
-    "cf/@cf/google/gemma-3-12b-it",
+    "cf/@cf/google/gemma-4-26b-a4b-it",
+    "cf/@cf/deepseek-ai/deepseek-v4.1-flash-1214",
     "cf/@cf/mistralai/mistral-small-3.1-24b-instruct",
     "cf/@cf/qwen/qwen2.5-coder-32b-instruct",
     "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "cf/@cf/openai/gpt-oss-120b",
+    "cf/@cf/google/gemma-3-12b-it",
+    "cf/@cf/meta/llama-3.2-3b-instruct",
+]
+CF_IMAGE_MODELS: list[str] = [
+    "@cf/black-forest-labs/flux-1-schnell",
+    "@cf/black-forest-labs/flux-2-klein-4b",
+    "@cf/black-forest-labs/flux-2-klein-9b",
+    "@cf/black-forest-labs/flux-2-dev",
+    "@cf/leonardo/phoenix-1.0",
 ]
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
 CF_DAILY_NEURON_LIMIT = 10000
 CF_DEFAULT_OFFLOAD_MODEL = "cf/@cf/meta/llama-3.1-8b-instruct-fast"
 CF_DEFAULT_ANALYST_OFFLOAD = "cf/@cf/mistralai/mistral-small-3.1-24b-instruct"
+_CF_CATALOG_CACHE: dict[str, Any] = {"ts": 0.0, "items": [], "total_count": 0, "fetched_at": ""}
 
 
 def classify_aircraft(model: str) -> dict[str, str]:
@@ -1164,6 +1175,128 @@ def save_cf_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 )
         conn.commit()
     return get_cf_settings()
+
+
+def get_pinned_cf_models() -> list[str]:
+    try:
+        with _DB_LOCK, get_db() as conn:
+            row = conn.execute("SELECT v FROM kv_settings WHERE k = 'cf_pinned_models'").fetchone()
+        if row and row["v"]:
+            arr = json.loads(row["v"])
+            if isinstance(arr, list):
+                return [str(x).strip() for x in arr if str(x).strip().startswith("cf/")]
+    except Exception:
+        pass
+    return []
+
+
+def set_pinned_cf_model(model_id: str, pinned: bool = True) -> list[str]:
+    m = (model_id or "").strip()
+    if m and not m.startswith("cf/"):
+        m = "cf/" + m
+    cur = get_pinned_cf_models()
+    if pinned:
+        if m and m not in cur:
+            cur.append(m)
+    else:
+        cur = [x for x in cur if x != m]
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('cf_pinned_models', ?, ?)",
+            (json.dumps(cur), utc_now()),
+        )
+        conn.commit()
+    return cur
+
+
+def get_active_cf_models() -> list[str]:
+    out = list(CF_MODELS)
+    for pm in get_pinned_cf_models():
+        if pm not in out:
+            out.append(pm)
+    return out
+
+
+def fetch_cloudflare_catalog(force: bool = False) -> dict[str, Any]:
+    """Query the live Cloudflare Workers AI model catalog (Text Generation + Text-to-Image) with 15m cache."""
+    now_m = time.monotonic()
+    if not force and _CF_CATALOG_CACHE["items"] and (now_m - _CF_CATALOG_CACHE["ts"] < 900):
+        pinned_set = set(get_active_cf_models())
+        items = [dict(it, pinned=(it["full_id"] in pinned_set)) for it in _CF_CATALOG_CACHE["items"]]
+        return {
+            "ok": True,
+            "cached": True,
+            "fetched_at": _CF_CATALOG_CACHE["fetched_at"],
+            "total_count": _CF_CATALOG_CACHE["total_count"],
+            "count": len(items),
+            "items": items,
+        }
+    account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
+    api_token = os.environ.get("CF_API_TOKEN", "").strip()
+    if not account_id or not api_token:
+        return {"ok": False, "error": "Cloudflare Workers AI not configured (.env missing CF_ACCOUNT_ID / CF_API_TOKEN)", "items": []}
+
+    seen_names: set[str] = set()
+    collected: list[dict[str, Any]] = []
+    total_reported = 0
+    for task_q in ("Text Generation", "Text-to-Image"):
+        for page in (1, 2):
+            qs = urllib.parse.urlencode({"task": task_q, "per_page": 100, "page": page})
+            url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search?{qs}"
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {api_token}", "User-Agent": "Proto-Memport/0.7"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            except Exception as exc:
+                if page == 1 and not collected:
+                    return {"ok": False, "error": f"Catalog fetch failed: {exc}", "items": []}
+                break
+            batch = data.get("result") or []
+            rinfo = data.get("result_info") or {}
+            total_reported = max(total_reported, int(rinfo.get("total_count") or 0))
+            for it in batch:
+                name = str(it.get("name") or "").strip()
+                if not name or name in seen_names:
+                    continue
+                seen_names.add(name)
+                t_name = str((it.get("task") or {}).get("name") or task_q)
+                desc = re.sub(r"\s+", " ", str(it.get("description") or "").strip())[:180]
+                full_id = f"cf/{name}" if t_name == "Text Generation" else name
+                collected.append({
+                    "name": name,
+                    "full_id": full_id,
+                    "task": t_name,
+                    "description": desc,
+                    "created_at": str(it.get("created_at") or "")[:10],
+                    "aircraft": classify_aircraft(full_id)["badge"] if t_name == "Text Generation" else "🎨 Image",
+                })
+            if len(batch) < 50:
+                break
+
+    collected.sort(key=lambda x: (0 if x["task"] == "Text Generation" else 1, x["created_at"] or "", x["name"]), reverse=False)
+    # Sort Text Generation newest-first so latest flagship models (gemma-4, deepseek-v4.1, gpt-oss-120b) shine at the top!
+    text_items = sorted([x for x in collected if x["task"] == "Text Generation"], key=lambda x: (x["created_at"], x["name"]), reverse=True)
+    img_items = sorted([x for x in collected if x["task"] != "Text Generation"], key=lambda x: (x["created_at"], x["name"]), reverse=True)
+    ordered = text_items + img_items
+
+    _CF_CATALOG_CACHE["ts"] = now_m
+    _CF_CATALOG_CACHE["items"] = ordered
+    _CF_CATALOG_CACHE["total_count"] = total_reported or len(ordered)
+    _CF_CATALOG_CACHE["fetched_at"] = utc_now()
+
+    pinned_set = set(get_active_cf_models())
+    items = [dict(it, pinned=(it["full_id"] in pinned_set)) for it in ordered]
+    return {
+        "ok": True,
+        "cached": False,
+        "fetched_at": _CF_CATALOG_CACHE["fetched_at"],
+        "total_count": _CF_CATALOG_CACHE["total_count"],
+        "count": len(items),
+        "items": items,
+    }
 
 
 def get_daily_neuron_usage() -> dict[str, Any]:
@@ -4891,8 +5024,9 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
         )
 
     all_models = list(models)
+    active_cf = get_active_cf_models()
     if cf_configured():
-        for cm in CF_MODELS:
+        for cm in active_cf:
             if cm not in all_models:
                 all_models.append(cm)
 
@@ -4912,7 +5046,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.7.0",
+        "version": "0.7.1",
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -4927,7 +5061,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
         "all_pilot_tools": list(ALL_PILOT_TOOLS),
         "all_carts": all_carts_list,
         "ollama_models": all_models,
-        "cf_models": CF_MODELS,
+        "cf_models": active_cf,
         "cf_neurons": get_daily_neuron_usage(),
         "tower_bays": tower_bays,
         "teams": teams,
@@ -5126,7 +5260,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.0", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.1", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/cloudflare/status":
@@ -5134,10 +5268,19 @@ class MemportHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "neurons": get_daily_neuron_usage(),
                 "settings": get_cf_settings(),
-                "models": CF_MODELS,
+                "models": get_active_cf_models(),
+                "pinned_models": get_pinned_cf_models(),
+                "image_models": CF_IMAGE_MODELS,
                 "image_model": CF_IMAGE_MODEL,
                 "env_file_present": (HERE / ".env").exists() or (HERE / ".env.local").exists(),
             })
+            return
+
+        if path == "/api/cloudflare/catalog":
+            load_local_env(override=False)
+            force_ref = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            res = fetch_cloudflare_catalog(force=force_ref)
+            self._send_json(res, 200 if res.get("ok") else 502)
             return
 
         if path == "/api/chat":
@@ -6129,17 +6272,35 @@ class MemportHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "model": test_model, "error": str(exc)}, 502)
             return
 
-        # POST /api/cloudflare/imagine — Generate a Flux.1 Schnell illustration directly into drafts/
+        # POST /api/cloudflare/pin — Pin or unpin any live Cloudflare Workers AI model into the bay model dropdowns
+        if path == "/api/cloudflare/pin":
+            mdl = str(body.get("model") or "").strip()
+            pinned = bool(body.get("pinned", True))
+            if not mdl:
+                self._send_json({"error": "model is required"}, 400)
+                return
+            pinned_list = set_pinned_cf_model(mdl, pinned=pinned)
+            self._send_json({
+                "ok": True,
+                "model": mdl if mdl.startswith("cf/") else f"cf/{mdl}",
+                "pinned": pinned,
+                "pinned_models": pinned_list,
+                "models": get_active_cf_models(),
+            })
+            return
+
+        # POST /api/cloudflare/imagine — Generate a Flux illustration directly into drafts/
         if path == "/api/cloudflare/imagine":
             load_local_env(override=False)
             prompt_txt = str(body.get("prompt") or "").strip()
             slug = str(body.get("slug") or "studio").strip()
             steps = int(body.get("steps") or 4)
+            img_model = str(body.get("model") or CF_IMAGE_MODEL).strip() or CF_IMAGE_MODEL
             if not prompt_txt:
                 self._send_json({"error": "prompt is required"}, 400)
                 return
             try:
-                res = call_cloudflare_image(prompt_txt, slug=slug, steps=steps)
+                res = call_cloudflare_image(prompt_txt, slug=slug, steps=steps, model=img_model)
                 res["neurons"] = get_daily_neuron_usage()
                 self._send_json(res, 201)
             except Exception as exc:
@@ -6512,7 +6673,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.7.0 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.1 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
