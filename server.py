@@ -3052,17 +3052,17 @@ def _execute_bay_flight(
                 recent_chat = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 7",
+                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 10",
                         (chat_origin_chan,),
                     ).fetchall()
                 ]
             recent_chat.reverse()
             if recent_chat:
                 chat_hist = "\n".join(
-                    f"[{m['created_at'][11:19]}Z] {m['sender']}" + (f" ({m['model']})" if m.get("model") else "") + f": {m['text'][:450]}"
+                    f"[{m['created_at'][11:19]}Z] {m['sender']}" + (f" ({m['model']})" if m.get("model") else "") + f": {m['text'][:550]}"
                     for m in recent_chat
                 )
-                context_blocks.append(f"=== RECENT CHAT ROOM CONVERSATION (#{chat_origin_chan}) ===\n{chat_hist[:2400]}")
+                context_blocks.append(f"=== RECENT CHAT ROOM CONVERSATION (#{chat_origin_chan}) ===\n{chat_hist[:3800]}")
                 hot_topics.append(f"chat:#{chat_origin_chan}")
 
         # Optional Shared Team Blackboard Cart read at preflight
@@ -3104,7 +3104,18 @@ def _execute_bay_flight(
         is_polymath = eff_tid == "polymath-lab" or bay_id.startswith("poly-")
         pub_archive = _list_published_headlines(limit=12) if is_newsroom else ""
 
-        if is_polymath:
+        # In Meeting Room chat mode, keep the prompt clean and conversational (skip bulk RSS/cart dumps unless asked for a draft/article!)
+        if is_chat_reply:
+            wants_draft_ref = bool(re.search(r"\b(article|draft|post|revise|paste|show|headline|wire|source)\b", mission, flags=re.I))
+            if wants_draft_ref:
+                rev_name, rev_text = _find_requested_draft(cue_blob)
+                if rev_name and rev_text:
+                    context_blocks.append(f"=== REFERENCED DRAFT (drafts/{rev_name}) ===\n{rev_text[:3200]}")
+            own_brief = _gather_recent_passages_text(cart_id, limit=1)[:700]
+            if own_brief and wants_draft_ref:
+                context_blocks.append(f"=== LIGHT MEMORY NOTE ({cart_id}) ===\n{own_brief}")
+            append_flight_log(bay_id, "CHAT_MEETING", f"Entered #{chat_origin_chan} meeting room (conversational mode; bulk production wire skipped)")
+        elif is_polymath:
             # Polymath Colloquium: keep the 5 domain specialists INDEPENDENT in Round 1 (anti-groupthink!),
             # and have the Project Manager / PI Synthesizer gather ALL 5 specialists' latest deliverables!
             if bay_id == "poly-pi":
@@ -3430,7 +3441,9 @@ def _execute_bay_flight(
             f"format its first mention as a clickable Markdown hyperlink like [Project Name](exact_url) — and include a short 'Sources' link list at the bottom for articles/drafts. Only link exact URLs present in context.\n"
             f"Note your output budget is {num_predict} tokens (preset={fuel_preset}) — pace your response to finish cleanly with a full conclusion.\n"
             + (
-                f"You are replying directly in chat channel #{chat_origin_chan}. Speak naturally and directly to the user/team without adding HANDOFF_TO unless explicitly asked.\n"
+                f"MEETING ROOM MODE (#{chat_origin_chan}): You are in the team's editorial watercooler / meeting room chatting with the Managing Editor and teammates — NOT filing a formal production report, RSS summary, or draft.\n"
+                f"Read what your teammates said above, stay strictly on the conversation topic, speak with your own distinct voice ({role}, model={model}), push back on clichés or weak ideas constructively, remix/build on good points, and NEVER copy-paste a teammate's exact suggestions or dump unrelated headlines/URLs!\n"
+                f"Do not add HANDOFF_TO unless explicitly asked.\n"
                 if is_chat_reply
                 else (
                     f"If you want to hand off or ask a follow-up question to another worker bay, end with one optional line:\n"
@@ -5091,7 +5104,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.7.3",
+        "version": "0.7.4",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "membot_url": BRIDGE.url,
@@ -5307,7 +5320,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.7.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/desk":
@@ -5614,7 +5627,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                 with _DB_LOCK, get_db() as conn:
                     bay_ids = {r[0] for r in conn.execute("SELECT bay_id FROM bays WHERE is_tower = 0").fetchall()}
                     team_ids = {r[0] for r in conn.execute("SELECT team_id FROM teams").fetchall()}
-                for m_id in mentions[:2]:
+                for m_id in mentions[:4]:
                     if m_id in team_ids:
                         if re.match(r"^\s*/launch\b", text, flags=re.I):
                             clean_b = re.sub(r"^\s*/launch\s*", "", text, flags=re.I).strip()
@@ -6919,7 +6932,7 @@ def main() -> int:
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.7.3 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.7.4 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
