@@ -103,3 +103,19 @@ Even an Apple-clean interface needs gentle orientation when introducing new ment
 - **Unified Command Palette (`⌘K` / `Ctrl+K`):** Could a single Raycast/Linear-style command bar replace half the top-bar buttons (`Hangar`, `Resources`, `Schedules`, `Feeds`, `Switch View`, `Launch Team`)?
 - **Visual Team Pipeline Graph:** Instead of text arrows (`ai-researcher → ai-analyst → ai-journalist`), render a calm horizontal node strip where an animated light pulse glides from node to node during `AUTO` relays (and pauses visually at a glowing amber gate icon when `Hold at Gate` is armed).
 - **Ambient Motion Discipline:** Keep idle state 100% still; use motion strictly to communicate live inference, relay handoffs, or newly landed drafts.
+
+---
+
+## CC-12 · The 3-Layer Progressive Disclosure Pyramid & Modular Templates *(Added Dec 23, 2026)*
+As Memport grows richer (Team Hangars, 8 Safety-First Blueprints, Cloudflare Hybrid Auto-Dispatch, Ambient Room Listener, My Desk Pop-Up DMs, Flux/Nano Banana Art, Sealed Carts, Native MCP), a consumer-friendly front end cannot show every switch on day one. Follow the **GarageBand → Logic Pro / Raycast** progressive-disclosure pyramid — **one core engine, three user-selected lenses**:
+
+1. **Layer 1 · Studio / Consumer Surface (Default `🖥 Desk View`):**
+   - Pick a modular Mission Template (*Newsroom*, *Personal Assistant*, *Office Desk*, *Research Seminar*), converse in **Chat / My Desk**, read **Drafts & Deliverables**, and press **Go / Pause**.
+   - Zero bay slot math, zero neuron gauges, zero raw tool allowlists, zero ATC telemetry exposed until the user opts in.
+2. **Layer 2 · Modular Switches (Grow Detail On Demand):**
+   - Templates ship modularly so users flip capability switches as they get comfortable: *Team Hangars*, *Cloudflare Parallel Fleet*, *Ambient Room + Speaking Chips*, *Flight Schedules*, *Image Gen (Flux / Nano Banana)*, *Shared Team Blackboards*.
+   - Each switch unlocks only its own clean controls without cluttering the base desk.
+3. **Layer 3 · Full Pro / Commercial ATC Tower (`✈ Flight Deck`):**
+   - Full mission control: Adobe-style Floating Bay Palettes, Saved Workspace Layouts, Cue Interjections, Step Trails, Per-Bay Tool Allowlists, 6-Signal Auto-Dispatch, Native MCP Server (`POST /mcp`).
+   - Natural commercial / small-office tier boundary: **MIT Open-Source Core** (local-first Desk + Flight Deck) vs. **Commercial / Local-First Office Pro** (Vector+ Studio security clearances, tamper-evident Sealed Cart compliance logs for vets/dentists/solo CPAs/gov contractors, multi-user seats, managed MCP connectors, and local voice mode).
+   - *Key insight:* Building the full ATC engine first is the right order — hiding complexity cleanly on top of a rock-solid memory & safety-gate engine is 10× easier than bolting real orchestration onto a simplified toy UI later.
