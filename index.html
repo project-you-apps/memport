@@ -2226,9 +2226,17 @@
       const chBtn = $('chatChipsBtn');
       const ambStrip = $('chatAmbientStrip');
       if (ambBtn) {
-        const isOn = Boolean(amb?.enabled);
-        ambBtn.textContent = isOn ? '🟢 Ambient: ON' : '⚪ Ambient: OFF';
-        ambBtn.className = isOn ? 'btn-xs btn-encourage' : 'btn-xs';
+        const amode = amb?.ambient_mode || (amb?.enabled ? 'on' : 'off');
+        if (amode === 'auto_delay_1m') {
+          ambBtn.textContent = '⏳ Ambient: Auto-Delay-1m';
+          ambBtn.className = 'btn-xs btn-elaborate';
+        } else if (amode === 'on') {
+          ambBtn.textContent = '🟢 Ambient: ON';
+          ambBtn.className = 'btn-xs btn-encourage';
+        } else {
+          ambBtn.textContent = '⚪ Ambient: OFF';
+          ambBtn.className = 'btn-xs';
+        }
       }
       if (toBtn) toBtn.style.display = amb?.enabled ? 'inline-block' : 'none';
       if (chBtn) {
@@ -2242,7 +2250,11 @@
           const agentsLine = (amb.agents || []).map(a =>
             `${esc(a.bay_id)}: ${amb.chips_enabled ? `${a.chips_left}/${a.chips_max}🎟` : 'open'}${a.pass_count ? ` (${a.pass_count} pass)` : ''}`
           ).join(' · ');
-          ambStrip.innerHTML = `<span class="pulse-dot"></span><b>Ambient Listening (${amb.poll_sec || 12}s)</b> · ${agentsLine || 'no active team bays'} <span style="margin-left:auto;color:var(--amber)">fuse: ${amb.consec_agent_turns || 0}/${amb.max_consec_agent_turns || 12} turns</span>`;
+          const cdSec = Number(amb.cooldown_remaining_sec || 0);
+          const modeLabel = cdSec > 0
+            ? `<b style="color:var(--amber)">⏳ Cooldown (${cdSec}s until auto-reset)</b>`
+            : (amb.ambient_mode === 'auto_delay_1m' ? `<b>⏳ Auto-Delay-1m (${amb.poll_sec || 12}s)</b>` : `<b>Ambient Listening (${amb.poll_sec || 12}s)</b>`);
+          ambStrip.innerHTML = `<span class="pulse-dot"></span>${modeLabel} · ${agentsLine || 'no active team bays'} <span style="margin-left:auto;color:var(--amber)">fuse: ${amb.consec_agent_turns || 0}/${amb.max_consec_agent_turns || 12} turns</span>`;
         } else {
           ambStrip.style.display = 'none';
         }
@@ -4736,14 +4748,20 @@
     $('chatAmbientBtn').onclick = async () => {
       const chan = state.activeChatChannel || 'ai-newsroom';
       const cur = (state.data?.ambient_rooms || {})[chan] || {};
-      const nextOn = !cur.enabled;
+      const curMode = cur.ambient_mode || (cur.enabled ? 'on' : 'off');
+      const nextMode = curMode === 'off' ? 'on' : (curMode === 'on' ? 'auto_delay_1m' : 'off');
       const r = await api('/api/chat/ambient', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ channel: chan, enabled: nextOn }),
+        body: JSON.stringify({ channel: chan, ambient_mode: nextMode }),
       });
       if (r.ok) {
-        toast(nextOn ? `🟢 Ambient Room ON in #${chan} (click ✋ Time Out! anytime)` : `⚪ Ambient Room paused in #${chan}`);
+        const labels = {
+          on: `🟢 Ambient Room ON in #${chan} (pauses at fuse; click again for Auto-Delay-1m)`,
+          auto_delay_1m: `⏳ Ambient Room AUTO-DELAY-1m in #${chan} (60s breather at fuse, then auto-resets!)`,
+          off: `⚪ Ambient Room OFF in #${chan}`,
+        };
+        toast(labels[nextMode]);
         await refreshState();
         await loadChatRoom(true);
       }

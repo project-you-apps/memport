@@ -4259,12 +4259,14 @@ def get_ambient_config(channel: str) -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "channel": chan,
         "enabled": False,
+        "ambient_mode": "off",  # 'off' | 'on' | 'auto_delay_1m'
         "chips_enabled": False,
         "chips_per_window": 3,
         "window_min": 15,
         "poll_sec": 12,
         "max_consec_agent_turns": 12,
         "consec_agent_turns": 0,
+        "cooldown_until_ts": 0.0,
     }
     try:
         with _DB_LOCK, get_db() as conn:
@@ -4274,6 +4276,8 @@ def get_ambient_config(channel: str) -> dict[str, Any]:
             if isinstance(parsed, dict):
                 defaults.update(parsed)
                 defaults["channel"] = chan
+                if "ambient_mode" not in parsed:
+                    defaults["ambient_mode"] = "on" if defaults.get("enabled") else "off"
     except Exception:
         pass
     return defaults
@@ -4282,8 +4286,19 @@ def get_ambient_config(channel: str) -> dict[str, Any]:
 def save_ambient_config(channel: str, updates: dict[str, Any]) -> dict[str, Any]:
     chan = (channel or "ai-newsroom").strip() or "ai-newsroom"
     cfg = get_ambient_config(chan)
-    if "enabled" in updates:
+    if "ambient_mode" in updates and updates["ambient_mode"] is not None:
+        am = str(updates["ambient_mode"]).strip().lower()
+        if am in ("off", "on", "auto_delay_1m"):
+            cfg["ambient_mode"] = am
+            cfg["enabled"] = am != "off"
+            cfg["cooldown_until_ts"] = 0.0
+            if cfg["enabled"]:
+                _AMBIENT_ABORTED_CHANNELS.discard(chan)
+                cfg["consec_agent_turns"] = 0
+    elif "enabled" in updates:
         cfg["enabled"] = bool(updates["enabled"])
+        cfg["ambient_mode"] = "on" if cfg["enabled"] else "off"
+        cfg["cooldown_until_ts"] = 0.0
         if cfg["enabled"]:
             _AMBIENT_ABORTED_CHANNELS.discard(chan)
             cfg["consec_agent_turns"] = 0
@@ -4299,6 +4314,8 @@ def save_ambient_config(channel: str, updates: dict[str, Any]) -> dict[str, Any]
         cfg["max_consec_agent_turns"] = max(2, min(40, int(updates["max_consec_agent_turns"])))
     if "consec_agent_turns" in updates and updates["consec_agent_turns"] is not None:
         cfg["consec_agent_turns"] = max(0, int(updates["consec_agent_turns"]))
+    if "cooldown_until_ts" in updates and updates["cooldown_until_ts"] is not None:
+        cfg["cooldown_until_ts"] = float(updates["cooldown_until_ts"])
     with _DB_LOCK, get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES (?, ?, ?)",
@@ -4401,9 +4418,12 @@ def get_ambient_channel_status(channel: str) -> dict[str, Any]:
             "pass_count": int(sr.get("pass_count") or 0),
             "last_seen_msg_id": int(sr.get("last_seen_msg_id") or 0),
         })
+    cd_until = float(cfg.get("cooldown_until_ts") or 0.0)
+    cooldown_remaining_sec = max(0, int(round(cd_until - now_ts))) if cd_until > now_ts else 0
     return {
         **cfg,
         "latest_msg_id": latest_id,
+        "cooldown_remaining_sec": cooldown_remaining_sec,
         "agents": agents_status,
         "total_passes": sum(a["pass_count"] for a in agents_status),
     }
@@ -4440,31 +4460,63 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                 if not agents:
                     continue
 
-                # Anti-Furby safety fuse: auto-pause after N consecutive agent turns without human input
+                # Anti-Furby safety fuse: either pause cleanly ('on') OR enter a 60s auto-reset cooldown ('auto_delay_1m')!
                 consec = int(st.get("consec_agent_turns", 0))
                 max_consec = int(st.get("max_consec_agent_turns", 12))
+                amode = str(st.get("ambient_mode") or ("on" if st.get("enabled") else "off"))
+                cd_until = float(st.get("cooldown_until_ts") or 0.0)
+                now_wall = time.time()
+                if cd_until > 0:
+                    if now_wall < cd_until:
+                        continue
+                    # 1-minute cooldown finished -> reset fuse and resume listening!
+                    save_ambient_config(chan, {"consec_agent_turns": 0, "cooldown_until_ts": 0.0})
+                    consec = 0
                 if consec >= max_consec:
-                    save_ambient_config(chan, {"enabled": False})
-                    post_chat_message(
-                        chan,
-                        "Flight Control",
-                        f"✋ **Ambient Room Auto-Paused** after `{consec}/{max_consec}` consecutive agent turns without a human check-in (anti-Furby safety fuse!). Reply in chat or click **🟢 Ambient** to resume.",
-                        sender_kind="system",
-                    )
+                    if amode == "auto_delay_1m":
+                        save_ambient_config(chan, {"cooldown_until_ts": now_wall + 60.0})
+                        post_chat_message(
+                            chan,
+                            "Flight Control",
+                            f"⏳ **Ambient Room Auto-Delay (1m)** — reached `{consec}/{max_consec}` turns; taking a 60s breather before auto-resetting the fuse (click **✋ Time Out!** anytime to hard-stop).",
+                            sender_kind="system",
+                        )
+                    else:
+                        save_ambient_config(chan, {"ambient_mode": "off"})
+                        post_chat_message(
+                            chan,
+                            "Flight Control",
+                            f"✋ **Ambient Room Auto-Paused** after `{consec}/{max_consec}` consecutive agent turns without a human check-in (anti-Furby safety fuse!). Reply in chat or click **🟢 Ambient** to resume.",
+                            sender_kind="system",
+                        )
                     continue
 
                 # Wait if any bay in this team is currently flying or holding (one speaker at a time!)
                 with _DB_LOCK, get_db() as conn:
                     busy_rows = conn.execute(
-                        "SELECT bay_id, status FROM bays WHERE is_tower = 0 AND bay_id IN ({})".format(",".join("?" for _ in agents)),
+                        "SELECT bay_id, status, role FROM bays WHERE is_tower = 0 AND bay_id IN ({})".format(",".join("?" for _ in agents)),
                         [a["bay_id"] for a in agents],
                     ).fetchall()
                     last_msg = conn.execute(
                         "SELECT id, sender, sender_kind FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 1",
                         (chan,),
                     ).fetchone()
+                    last_human = conn.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND sender_kind = 'human'",
+                        (chan,),
+                    ).fetchone()
+                    last_human_id = int(last_human[0]) if last_human else 0
+                    since_human_rows = conn.execute(
+                        "SELECT sender FROM chat_messages WHERE channel = ? AND sender_kind = 'agent' AND id > ?",
+                        (chan, last_human_id),
+                    ).fetchall()
                 if not last_msg:
                     continue
+                role_by_bay = {r["bay_id"]: (r["role"] or "generalist").lower() for r in busy_rows}
+                spoken_counts: dict[str, int] = {}
+                for sr in since_human_rows:
+                    nm = str(sr["sender"] or "")
+                    spoken_counts[nm] = spoken_counts.get(nm, 0) + 1
                 latest_id = int(last_msg["id"])
                 latest_sender = str(last_msg["sender"] or "")
                 any_busy = any(
@@ -4488,18 +4540,27 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                 # Pick whoever is furthest behind in the room conversation
                 eligible.sort(key=lambda a: (a["last_seen_msg_id"], a["chips_used"]))
                 pick = eligible[0]
+                my_turns = spoken_counts.get(pick["label"], 0)
+                my_role = role_by_bay.get(pick["bay_id"], "generalist")
+                beat_lens = {
+                    "researcher": "YOUR BEAT LENS (Researcher): Verify whether claims/numbers are actually grounded in primary sources and call out concrete evidence gaps — do NOT pad with generic policy wish-lists.",
+                    "analyst": "YOUR BEAT LENS (Analyst): Hunt for the non-obvious structural tension, trade-off, or contrarian counterargument everyone else missed.",
+                    "journalist": "YOUR BEAT LENS (Journalist): Protect the reader! Push to CUT scope and sharpen the angle instead of bolting on more subtopics, and call out dull/cliché titles.",
+                }.get(my_role, "YOUR BEAT LENS: Contribute only sharp, concrete, non-redundant substance.")
                 chip_note = (
                     f"SPEAKING BUDGET: You have {pick['chips_left']}/{pick['chips_max']} speaking chips left in this {st['window_min']}-minute window. "
                     if chips_on
-                    else "SPEAKING ETIQUETTE: Keep the room sharp, natural, and on-topic — no polite-loop filler! "
+                    else ""
                 )
                 amb_mission = (
-                    f"[CHAT #{chan} AMBIENT ROOM LISTEN] New message(s) just landed in #{chan}. "
-                    f"{chip_note}"
-                    f"Read the recent #{chan} conversation above carefully. Speak ONLY if you have genuine pushback, "
-                    f"a fresh concrete idea, a useful question, or a real refinement to add to the team's current topic. "
-                    f"If teammates already covered it or the discussion feels naturally settled, reply with ONLY `[PASS]` "
-                    f"(exact token, no other words) — passing is encouraged and respects the room!"
+                    f"[CHAT #{chan} AMBIENT ROOM LISTEN] New message(s) landed in #{chan}. "
+                    f"TURN SELF-AWARENESS: You have already spoken {my_turns} time(s) since the Managing Editor's last message. "
+                    f"{chip_note}{beat_lens}\n"
+                    f"DELTA-ONLY 'WHY' RULE (Non-draconian, high-signal etiquette):\n"
+                    f"1. If you agree with teammates, you MUST state a BRAND-NEW concrete reason, risk, or angle nobody has raised yet ('Why I agree: ...').\n"
+                    f"2. NEVER agree twice in the same sequence just to second consensus — if you already backed this idea and no one posed a new challenge/question for your beat, reply ONLY `[PASS]`.\n"
+                    f"3. Do NOT repeat the article title, do NOT emit `[ELABORATE]`/`[ENCOURAGE]` tags, and do NOT pile on kitchen-sink subtopics.\n"
+                    f"4. If the point is naturally settled, reply with ONLY `[PASS]` (exact token, no other words) as a respectful nod."
                 )
                 launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url)
         except Exception:
@@ -5397,7 +5458,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.1",
+        "version": "0.8.2",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5614,7 +5675,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.1", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -5909,17 +5970,17 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json(resp_obj, 200, close_conn=True)
             return
 
-        # POST /api/chat/ambient — Configure/toggle Ambient Room Listener & optional Speaking Chips per channel
+        # POST /api/chat/ambient — Configure/toggle Ambient Room Listener (OFF / ON / Auto-Delay-1m) & Speaking Chips
         if path == "/api/chat/ambient":
             chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
+            prev_cfg = get_ambient_config(chan)
             cfg = save_ambient_config(chan, body)
-            if cfg.get("enabled"):
-                # Initialize cursors to current latest_id-1? No: keep existing cursors or seed to latest so they react to next message cleanly!
-                st_now = get_ambient_channel_status(chan)
+            if cfg.get("enabled") and (cfg.get("ambient_mode") != prev_cfg.get("ambient_mode") or not prev_cfg.get("enabled")):
+                mode_lbl = "⏳ **Ambient Room AUTO-DELAY (1m)**" if cfg.get("ambient_mode") == "auto_delay_1m" else "🟢 **Ambient Room ON**"
                 post_chat_message(
                     chan,
                     "Flight Control",
-                    f"🟢 **Ambient Room ON** in `#{chan}` (poll={cfg['poll_sec']}s, chips={'ON ' + str(cfg['chips_per_window']) + '/' + str(cfg['window_min']) + 'm' if cfg['chips_enabled'] else 'OFF (open floor)'}, fuse={cfg['max_consec_agent_turns']} turns). Agents may speak or `[PASS]` — click **✋ Time Out!** anytime to pause.",
+                    f"{mode_lbl} in `#{chan}` (poll={cfg['poll_sec']}s, chips={'ON ' + str(cfg['chips_per_window']) + '/' + str(cfg['window_min']) + 'm' if cfg['chips_enabled'] else 'OFF'}, fuse={cfg['max_consec_agent_turns']} turns). Delta-Only Why Rule active — click **✋ Time Out!** anytime to hard-stop.",
                     sender_kind="system",
                 )
             self._send_json({"ok": True, **get_ambient_channel_status(chan)})
@@ -5929,14 +5990,14 @@ class MemportHandler(BaseHTTPRequestHandler):
         if path == "/api/chat/ambient/timeout":
             chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
             _AMBIENT_ABORTED_CHANNELS.add(chan)
-            save_ambient_config(chan, {"enabled": False, "consec_agent_turns": 0})
+            save_ambient_config(chan, {"ambient_mode": "off", "consec_agent_turns": 0, "cooldown_until_ts": 0.0})
             post_chat_message(
                 chan,
                 "Flight Control",
-                f"✋ **TIME OUT called by Managing Editor** — Ambient Room paused in `#{chan}`! The floor is yours.",
+                f"✋ **TIME OUT called by Managing Editor** — Ambient Room hard-stopped in `#{chan}`! The floor is yours.",
                 sender_kind="system",
             )
-            self._send_json({"ok": True, "channel": chan, "enabled": False, "message": f"✋ Time Out! Ambient Room paused in #{chan}."})
+            self._send_json({"ok": True, "channel": chan, "enabled": False, "ambient_mode": "off", "message": f"✋ Time Out! Ambient Room paused in #{chan}."})
             return
 
         # POST /api/chat — Discord-style Team Chat Room message (+ @mention live pilot/team dispatch!)
@@ -5952,7 +6013,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             if sender_kind == "human":
                 _AMBIENT_ABORTED_CHANNELS.discard(chan)
                 if get_ambient_config(chan).get("enabled"):
-                    save_ambient_config(chan, {"consec_agent_turns": 0})
+                    save_ambient_config(chan, {"consec_agent_turns": 0, "cooldown_until_ts": 0.0})
             dispatched: list[str] = []
             # Meeting Room dispatch:
             #  - @bay_id   -> directly addressed to that specific pilot
@@ -7291,7 +7352,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.1 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.2 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
