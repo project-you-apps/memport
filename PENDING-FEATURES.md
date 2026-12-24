@@ -54,7 +54,10 @@
 - [ ] **Per-Bay "Memory Aperture" Control (`Laser / Balanced / Deep Dive`)** — Editable recall breadth right beside Fuel in every Floating Palette (`Laser`: `top_k=3 / hot=5` to keep local 8B/14B VRAM & RAM lean; `Balanced`: `top_k=6 / hot=8`; `Deep Dive`: `top_k=12 / hot=15` for large-context Analysts & PI Synthesizers).
 - [x] **Targeted `membox_search` Episodic Recall at Preflight** *(Shipped in v0.6!)* — Automatically runs semantic `membox_search` (`top_k=3`) matched to incoming cues at preflight alongside latest passages (and touches Hot Stack) so growing carts stay crisp without prompt bloat.
 - [x] **Membot "Why Note" Surfaced Everywhere** *(Shipped in v0.6!)* — Hydrates and displays each passage's `reasoning` (*Why Note*) alongside `agent_id`, score, and tags inside structured Semantic Search Cards, Cart Inspector, and upstream agent context blocks.
-- [ ] **Long-Term Cart Consolidation & Subcarts** — Periodic archiving/rollup of older cycles (`subcart_create` / `federate_consolidate`) so active carts stay crisp over months of use.
+- [ ] **Long-Term Cart Consolidation, Subcarts & Hot/Warm/Cold Storage Hygiene** *(expanded Dec 23!)* — Keep active working carts lean and high-SNR over months/years:
+  - **Exclude Casual Chat/Ambient Banter from Production Carts:** Keep `#channel` watercooler/ambient turns in SQLite `chat_messages` (with optional 1-click `💾 Imprint to Cart` for golden moments) so production `.cart.npz` files hold only verified research, deliverables, and Playbooks.
+  - **Hot / Warm / Cold Tiers:** Active working carts (`<500` passages) stay mounted Hot in RAM; older cycles roll up via Membot `subcart_create` / `federate_consolidate` into unmounted Warm **`🔒 SEALED`** quarterly archive subcarts (`0` RAM when unmounted); operational exhaust (`flight_log` details, older journals, raw media → WebP/AVIF) rotates/compresses to Cold storage (NAS / Cloudflare R2).
+  - **Membot Core Tie-In:** Align with existing 8-month Membot storage/quantization design (`float16`/`int8` embeddings & `project-you` data-lake consolidation!).
 - [ ] **Membot Core Upstream Wish-List (separate repo):**
   - [ ] `membox_get_passage(cart_id, idx)` MCP tool for full untruncated passage reads even when file ACLs restrict direct `.cart.npz` reads.
   - [ ] Per-cart rate-limit scoping (logged in `BUG-rate-limit-scope.md`).
