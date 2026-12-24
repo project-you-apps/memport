@@ -1052,7 +1052,7 @@
   <header>
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>MEMPORT v0.7 <small>// AGENTIC OS OVERLAY · CLOUDFLARE HYBRID · TEAM HANGARS · STREAMING · MCP</small></span>
+      <span>MEMPORT v0.8 <small>// AGENTIC OS OVERLAY · AMBIENT ROOM · CLOUDFLARE HYBRID · TEAM HANGARS · MCP</small></span>
     </div>
     <div class="hdr-right">
       <button id="viewModeBtn" class="btn-xs" title="Toggle between Flight Deck (full ATC telemetry) and Desk View (calm Apple-meets-Tufte studio preview)">🖥 Desk View</button>
@@ -1168,12 +1168,16 @@
       <div id="tab-chat" class="tab-pane" style="display:none;flex-direction:column;flex:1;min-height:0;">
         <div class="chat-bar">
           <div id="chatChannels" style="display:flex;gap:5px;flex-wrap:wrap"></div>
-          <div style="margin-left:auto;display:flex;align-items:center;gap:6px">
-            <input id="chatHandle" type="text" value="Managing Editor" style="width:130px;font-size:11px;padding:3px 6px" title="Your display handle in the Team Chat Room (supports multi-user handles)" />
+          <div style="margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <input id="chatHandle" type="text" value="Managing Editor" style="width:120px;font-size:11px;padding:3px 6px" title="Your display handle in the Team Chat Room (supports multi-user handles)" />
+            <button id="chatAmbientBtn" class="btn-xs" title="Toggle Ambient Room Listener: agents watch for new teammate messages sequentially and choose to speak or reply silently with [PASS]">🟢 Ambient: OFF</button>
+            <button id="chatTimeoutBtn" class="btn-xs btn-danger" style="display:none" title="Big Red Time Out! Immediately pauses Ambient Room and stands down any in-flight ambient reply">✋ Time Out!</button>
+            <button id="chatChipsBtn" class="btn-xs" title="Optional Speaking Chips Budget: cap each agent to 3 unprompted ambient statements per 15 min window ([PASS] saves chips!)">🎟 Chips: OFF</button>
             <button id="chatFastModelBtn" class="btn-xs" title="Quick-switch active team pilots between qwen2.5:14b (5-10s in-VRAM chat) and gemma4:31b (deep writing)">⚡ Fast Chat</button>
             <button id="chatWrapUpBtn" class="btn-xs btn-elaborate" title="Send Producer Wrap-Up signal to the active channel's team">🌀 Wrap Up</button>
           </div>
         </div>
+        <div id="chatAmbientStrip" style="display:none;padding:4px 10px;border-bottom:1px solid var(--border);background:rgba(16,185,129,.08);font-family:var(--mono);font-size:10.5px;color:#a7f3d0;gap:8px;align-items:center;flex-wrap:wrap"></div>
         <div id="chatMessages" class="scroll"></div>
         <div class="chat-composer">
           <div id="chatMentionChips" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"></div>
@@ -2215,6 +2219,34 @@
       });
 
       const localBays = bays.filter(b => b.is_local_pilot).slice(0, 6);
+      // Sync Ambient Room controls & live Speaking Chips / [PASS] strip for this channel
+      const amb = (state.data?.ambient_rooms || {})[chan] || null;
+      const ambBtn = $('chatAmbientBtn');
+      const toBtn = $('chatTimeoutBtn');
+      const chBtn = $('chatChipsBtn');
+      const ambStrip = $('chatAmbientStrip');
+      if (ambBtn) {
+        const isOn = Boolean(amb?.enabled);
+        ambBtn.textContent = isOn ? '🟢 Ambient: ON' : '⚪ Ambient: OFF';
+        ambBtn.className = isOn ? 'btn-xs btn-encourage' : 'btn-xs';
+      }
+      if (toBtn) toBtn.style.display = amb?.enabled ? 'inline-block' : 'none';
+      if (chBtn) {
+        const cOn = Boolean(amb?.chips_enabled);
+        chBtn.textContent = cOn ? `🎟 Chips: ${amb.chips_per_window || 3}/${amb.window_min || 15}m` : '🎟 Chips: OFF';
+        chBtn.className = cOn ? 'btn-xs btn-primary' : 'btn-xs';
+      }
+      if (ambStrip) {
+        if (amb?.enabled) {
+          ambStrip.style.display = 'flex';
+          const agentsLine = (amb.agents || []).map(a =>
+            `${esc(a.bay_id)}: ${amb.chips_enabled ? `${a.chips_left}/${a.chips_max}🎟` : 'open'}${a.pass_count ? ` (${a.pass_count} pass)` : ''}`
+          ).join(' · ');
+          ambStrip.innerHTML = `<span class="pulse-dot"></span><b>Ambient Listening (${amb.poll_sec || 12}s)</b> · ${agentsLine || 'no active team bays'} <span style="margin-left:auto;color:var(--amber)">fuse: ${amb.consec_agent_turns || 0}/${amb.max_consec_agent_turns || 12} turns</span>`;
+        } else {
+          ambStrip.style.display = 'none';
+        }
+      }
       const fastBtn = $('chatFastModelBtn');
       if (fastBtn) {
         const chanTeam = teams.find(t => t.team_id === chan) || teams[0];
@@ -4701,6 +4733,47 @@
     $('chatSendBtn').onclick = sendChatRoomMessage;
     $('chatInput').onkeydown = (e) => { if (e.key === 'Enter') sendChatRoomMessage(); };
     $('chatWrapUpBtn').onclick = () => wrapUpTeam(state.activeChatChannel || 'ai-newsroom');
+    $('chatAmbientBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      const cur = (state.data?.ambient_rooms || {})[chan] || {};
+      const nextOn = !cur.enabled;
+      const r = await api('/api/chat/ambient', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan, enabled: nextOn }),
+      });
+      if (r.ok) {
+        toast(nextOn ? `🟢 Ambient Room ON in #${chan} (click ✋ Time Out! anytime)` : `⚪ Ambient Room paused in #${chan}`);
+        await refreshState();
+        await loadChatRoom(true);
+      }
+    };
+    $('chatTimeoutBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      const r = await api('/api/chat/ambient/timeout', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan }),
+      });
+      toast(r.ok ? r.message : 'Time Out failed');
+      await refreshState();
+      await loadChatRoom(true);
+    };
+    $('chatChipsBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      const cur = (state.data?.ambient_rooms || {})[chan] || {};
+      const nextChips = !cur.chips_enabled;
+      const r = await api('/api/chat/ambient', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan, chips_enabled: nextChips }),
+      });
+      if (r.ok) {
+        toast(nextChips ? `🎟 Speaking Chips ON (${r.chips_per_window}/${r.window_min}m per agent)` : '🎟 Speaking Chips OFF (open floor)');
+        await refreshState();
+        await loadChatRoom(true);
+      }
+    };
     $('resourcesBtn').onclick = openResourcesModal;
     $('verbosityBtn').onclick = () => {
       state.verbosity = state.verbosity === 'terse' ? 'verbose' : 'terse';
