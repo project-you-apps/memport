@@ -891,6 +891,15 @@ def init_db(db_path: Path = DB_PATH) -> None:
                         "UPDATE bays SET label = ?, slot = 0, capabilities = ?, model = ?, team_id = '', is_tower = 1, auto_claim = 0 WHERE bay_id = ?",
                         (bay["label"], bay["capabilities"], bay["model"], bay["bay_id"]),
                     )
+        # Startup Orphan Recovery: clear any ghost IN_FLIGHT/RUNNING statuses stranded by a server restart
+        conn.execute(
+            "UPDATE bays SET status = 'LANDED', ticker = 'Recovered from server restart — ready for takeoff', updated_at = ? WHERE status = 'IN_FLIGHT'",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE teams SET status = 'IDLE', active_cycle_id = '', pending_bay_id = '', updated_at = ? WHERE status = 'RUNNING'",
+            (now,),
+        )
         conn.commit()
 
 
@@ -5458,7 +5467,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.2",
+        "version": "0.8.3",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5675,7 +5684,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.2", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -7352,7 +7361,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.2 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.3 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
