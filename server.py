@@ -976,6 +976,10 @@ def set_flight_progress(bay_id: str, **fields: Any) -> None:
     _FLIGHT_PROGRESS[bay_id] = cur
 
 
+def clear_flight_progress(bay_id: str) -> None:
+    _FLIGHT_PROGRESS.pop(bay_id, None)
+
+
 def call_ollama_pilot(
     prompt: str,
     *,
@@ -5393,7 +5397,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.0",
+        "version": "0.8.1",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5610,7 +5614,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.0", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.1", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -7287,7 +7291,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.0 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.1 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
