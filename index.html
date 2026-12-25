@@ -1282,6 +1282,7 @@
       <div class="tabs">
         <button class="tab active" data-rtab="comms">Comms &amp; Steering</button>
         <button class="tab" data-rtab="tickets">Job Tickets <span id="openTicketsBadge" style="color:var(--cyan)"></span></button>
+        <button class="tab" data-rtab="tasklists">📋 Tasklists <span id="activeTasklistsBadge" style="color:var(--amber)"></span></button>
       </div>
 
       <!-- RIGHT PANE: COMMS -->
@@ -1357,6 +1358,25 @@
           </div>
         </div>
         <div id="ticketsList" class="scroll"></div>
+      </div>
+
+      <!-- RIGHT PANE: TEAM TASKLISTS & HOLD THE PRESSES (v0.9.0) -->
+      <div id="rtab-tasklists" style="display:none;flex-direction:column;flex:1;min-height:0;">
+        <div class="composer">
+          <div class="composer-row">
+            <select id="tlTeamSel" style="width:45%;font-size:11px" title="Team owning this assignment checklist"></select>
+            <input id="tlTitleInp" type="text" class="grow" placeholder="Checklist title (e.g., Morning Robotics Package)" />
+          </div>
+          <textarea id="tlStepsInp" rows="3" placeholder="One step per line (@bay: task · optional [gate] or [parallel] or [after #1]):&#10;@ai-researcher: Pull 3 breaking robotics stories&#10;@ai-analyst: Rank top story &amp; identify structural trade-offs&#10;[gate] @ai-journalist: Draft crisp 500-word brief" style="font-family:var(--mono);font-size:10.5px"></textarea>
+          <div class="composer-row" style="justify-content:space-between;flex-wrap:wrap;gap:5px">
+            <span style="font-size:10px;color:var(--muted)">Sequential by default · add <code>[parallel]</code> or <code>[gate]</code></span>
+            <div style="display:flex;gap:5px">
+              <button id="createTasklistBtn" class="btn-primary" style="font-size:11px">+ Launch Tasklist</button>
+              <button id="createHtpBtn" class="btn-xs btn-danger" style="padding:4px 8px;font-weight:700" title="Preempt &amp; stash active work, launch this checklist as Priority-0 Breaking HTP!">🚨 Hold the Presses!</button>
+            </div>
+          </div>
+        </div>
+        <div id="tasklistsList" class="scroll"></div>
       </div>
     </section>
   </main>
@@ -3210,10 +3230,16 @@
             <select data-fp-model="${esc(bid)}" class="grow" style="font-family:var(--mono);font-size:11px">
               ${modelOptionsHtml(b.model)}
             </select>
-            <select data-fp-fuel="${esc(bid)}" style="font-family:var(--mono);font-size:11px;width:132px" title="Output token budget (num_predict)">
+            <select data-fp-fuel="${esc(bid)}" style="font-family:var(--mono);font-size:11px;width:124px" title="Output token budget (num_predict)">
               ${fuelOptionsHtml(b.fuel_preset)}
             </select>
+            <select data-fp-aperture="${esc(bid)}" style="font-family:var(--mono);font-size:10.5px;width:118px" title="Memory Aperture: how deeply this pilot searches Membot cartridges at preflight (Laser=top-3, Balanced=top-6, Deep Dive=top-12)">
+              <option value="laser" ${(b.aperture || 'balanced') === 'laser' ? 'selected' : ''}>🎯 Laser (k=3)</option>
+              <option value="balanced" ${(b.aperture || 'balanced') === 'balanced' ? 'selected' : ''}>⚖ Balanced (k=6)</option>
+              <option value="deep" ${(b.aperture || 'balanced') === 'deep' ? 'selected' : ''}>🔭 Deep (k=12)</option>
+            </select>
           </div>
+          ${b.active_controller ? `<div style="font-family:var(--mono);font-size:10px;color:${b.is_flying ? 'var(--cyan)' : 'var(--muted)'};margin-bottom:4px">🎮 Controller: <b>${esc(b.active_controller)}</b></div>` : ''}
           <div class="form-row" style="justify-content:space-between;flex-wrap:wrap;gap:6px">
             <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px">
               <input type="checkbox" data-fp-auto="${esc(bid)}" ${b.auto_claim ? 'checked' : ''} /> Auto-Claim Tickets
@@ -3262,6 +3288,8 @@
         selM.onchange = () => updateBayConfig(bid, { model: selM.value });
         const selF = el.querySelector('[data-fp-fuel]');
         selF.onchange = () => updateBayConfig(bid, { fuel_preset: selF.value });
+        const selAp = el.querySelector('[data-fp-aperture]');
+        if (selAp) selAp.onchange = () => updateBayConfig(bid, { aperture: selAp.value });
         const chkA = el.querySelector('[data-fp-auto]');
         chkA.onchange = () => updateBayConfig(bid, { auto_claim: chkA.checked });
         const chkG = el.querySelector('[data-fp-gate]');
@@ -3352,9 +3380,11 @@
             ${b.aircraft ? `<span class="ac-badge" title="Pilot Aircraft Class: ${esc(b.aircraft.name)}">${esc(b.aircraft.icon)} ${esc(b.aircraft.badge)}</span>` : ''}
             <span class="model-badge" title="Active pilot model (change in floating palette ❐)">${esc(b.model)}</span>
             <span class="fuel-pill" title="Output token cap (change in floating palette ❐)">${esc(fuelLabel(b.fuel_preset, b.num_predict))}</span>
+            ${(b.aperture && b.aperture !== 'balanced') ? `<span class="tag" style="color:#c4b5fd" title="Membot Memory Aperture (change in floating palette ❐)">${b.aperture === 'laser' ? '🎯 Laser' : '🔭 Deep'}</span>` : ''}
             <span class="tag" title="Authorized tools (toggle in floating palette ❐): ${esc((b.tools || []).join(', '))}">🔧 ${(b.tools || []).length}</span>
             <span title="Membot cartridge &amp; stored passage count"><b>${esc(b.cart_id)}</b> (${b.n_patterns})</span>
             ${cartPill}
+            ${b.active_controller ? `<span class="tag" style="color:${b.is_flying ? 'var(--cyan)' : 'var(--muted)'};border-color:${b.is_flying ? 'rgba(56,189,248,.5)' : 'var(--border)'}" title="Active / last flight controller (prevents multi-operator collisions)">🎮 ${esc(b.active_controller)}</span>` : ''}
             ${b.auto_claim ? '<span style="color:var(--cyan)" title="Automatically claims matching open Job Tickets when idle">AUTO-TKT</span>' : ''}
           </div>
           <div class="bay-ticker" data-open-trail="${esc(b.bay_id)}" title="Click to inspect full Flight Step Trail (Footprints) &amp; save as Playbook: ${esc(b.ticker)}">▸ ${esc(b.ticker || 'Idle')}</div>
@@ -3466,6 +3496,7 @@
             </div>
             <div class="team-controls">
               <button class="btn-xs btn-takeoff" data-tlaunch="${esc(t.team_id)}" ${running ? 'disabled' : ''}>▸ Launch Team</button>
+              <button class="btn-xs btn-danger" data-thtp="${esc(t.team_id)}" style="background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.55);color:#fecaca" title="Hold the Presses! Immediately stash current work into Pending/Stash, pivot the entire crew onto a Priority-0 breaking task, and resume stashed work automatically when done!">🚨 HTP</button>
               ${completed ? `<button class="btn-xs btn-encourage" data-tack="${esc(t.team_id)}" title="Acknowledge finished mission and release Team task-lock for other operators &amp; Job Tickets">✓ Ack &amp; Release</button>` : ''}
               ${holding ? `<button class="btn-xs btn-elaborate" data-tresume="${esc(t.team_id)}">▸ Clear Gate (${esc(t.pending_bay_id)})</button>` : ''}
               ${(running || holding) ? `<button class="btn-xs btn-elaborate" data-twrapup="${esc(t.team_id)}" title="Producer Wrap-Up: halt follow-up detours and advance straight to closing draft">🌀 Wrap Up</button>` : ''}
@@ -3474,10 +3505,18 @@
               <button class="btn-xs" data-tshared="${esc(t.team_id)}" style="${t.shared_cart_id ? 'border-color:rgba(167,139,250,.55);color:#e9d5ff' : ''}" title="${t.shared_cart_id ? `Shared Team Blackboard Cart (${esc(t.shared_cart_id)}) — click to inspect or Shift-click to disable` : `Enable optional Shared Team Blackboard Cart (team-${esc(t.team_id)}) alongside private per-role carts`}">${t.shared_cart_id ? `📋 ${esc(t.shared_cart_id)} (${t.shared_cart_exists ? `${t.shared_cart_patterns}p` : 'new'})` : '+ Shared Cart'}</button>
               <a href="/feeds/${encodeURIComponent(t.team_id)}.xml" target="_blank" style="text-decoration:none" title="Live RSS 2.0 broadcast feed"><button type="button" class="btn-xs">📡 RSS</button></a>
               ${(!running && !holding) ? `<button class="btn-xs" data-tpark="${esc(t.team_id)}" ${t.can_park ? '' : 'disabled'} title="${esc(parkTitle)}">🏠 Park Team</button>` : ''}
+              ${t.active_htp_id ? `<span class="tag" style="color:#fecaca;border-color:rgba(248,113,113,.65);background:rgba(248,113,113,.15)" title="Priority-0 Hold the Presses tasklist currently active">🚨 HTP #${t.active_htp_id}</span>` : ''}
               ${lockPill}
               ${t.open_broadcasts > 0 ? `<span class="cue-dot" title="Active team broadcast cue(s) visible to all team members">📢 ${t.open_broadcasts}</span>` : ''}
               <span class="status-badge sb-${t.status === 'RUNNING' ? 'IN_FLIGHT' : (t.status === 'HOLDING' ? 'HOLDING' : (t.status === 'COMPLETED' ? 'LANDED' : 'READY'))}" style="margin-left:auto">${teamPulse}${esc(t.status)}</span>
             </div>
+            ${t.stashed_count > 0 ? `
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 7px;padding:5px 8px;border-radius:7px;border:1px dashed rgba(251,191,36,.5);background:rgba(251,191,36,.08);font-size:11px;color:#fde68a">
+                <span>📥 <b>${t.stashed_count}</b> stashed task${t.stashed_count > 1 ? 's' : ''} in Pending folder</span>
+                <button class="btn-xs btn-encourage" style="margin-left:auto" data-tresumestash="${esc(t.team_id)}" title="Pop stashed work back onto the active runway immediately">▶ Resume Stash</button>
+                <button class="btn-xs btn-danger" data-tdiscardstash="${esc(t.team_id)}" title="Empty the stash folder (agents will not return to stashed work)">🗑 Clear Stash</button>
+              </div>
+            ` : ''}
             <div style="margin-bottom:7px">
               <input type="text" data-tbrief="${esc(t.team_id)}" value="${esc(state.teamBriefs[t.team_id] || '')}" placeholder="Optional team brief (or click Launch Team directly)…" style="width:100%;font-size:11.5px;padding:4px 7px" />
             </div>
@@ -3549,6 +3588,26 @@
       });
       document.querySelectorAll('button[data-tlaunch]').forEach(btn => {
         btn.onclick = () => launchTeam(btn.dataset.tlaunch);
+      });
+      document.querySelectorAll('button[data-thtp]').forEach(btn => {
+        btn.onclick = () => triggerHoldThePressesUi(btn.dataset.thtp);
+      });
+      document.querySelectorAll('button[data-tresumestash]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tresumestash;
+          const r = await api(`/api/team/${encodeURIComponent(tid)}/resume-stash`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+          toast(r.ok ? `▶ Resumed ${(r.resumed_ids || []).length} stashed tasklist(s)!` : (r.error || 'Resume failed'));
+          await refreshState();
+        };
+      });
+      document.querySelectorAll('button[data-tdiscardstash]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tdiscardstash;
+          if (!confirm(`Clear stashed work for ${tid}? Agents will not return to it.`)) return;
+          const r = await api(`/api/team/${encodeURIComponent(tid)}/discard-stash`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+          toast(r.ok ? `🗑 Cleared ${r.cleared || 0} stashed tasklist(s)` : (r.error || 'Clear failed'));
+          await refreshState();
+        };
       });
       document.querySelectorAll('button[data-tresume]').forEach(btn => {
         btn.onclick = () => resumeTeamGate(btn.dataset.tresume);
@@ -4238,6 +4297,7 @@
         renderFloatingPalettes();
         renderComms();
         renderTickets();
+        renderTasklists();
         renderDraftList();
         renderHotStack();
         if (state.activeTab === 'chat') await loadChatRoom(false);
@@ -4272,8 +4332,160 @@
         document.querySelectorAll('.tab[data-rtab]').forEach(t => t.classList.toggle('active', t === tab));
         $('rtab-comms').style.display = state.activeRightTab === 'comms' ? 'flex' : 'none';
         $('rtab-tickets').style.display = state.activeRightTab === 'tickets' ? 'flex' : 'none';
+        $('rtab-tasklists').style.display = state.activeRightTab === 'tasklists' ? 'flex' : 'none';
+        if (state.activeRightTab === 'tasklists') renderTasklists(true);
       };
     });
+
+    // v0.9.0 TEAM TASKLISTS & HOLD THE PRESSES (PREEMPTIVE STASH STACK)
+    async function triggerHoldThePressesUi(teamId) {
+      const preset = (state.teamBriefs[teamId] || '').trim();
+      const brief = prompt(`🚨 HOLD THE PRESSES (${teamId})!\n\nCurrent team work will be stashed safely into Pending and automatically resumed after this breaking task finishes.\n\nEnter breaking mission brief:`, preset);
+      if (!brief || !brief.trim()) return;
+      const ctrl = ($('chatHandle')?.value || 'Managing Editor').trim();
+      const r = await api(`/api/team/${encodeURIComponent(teamId)}/hold-the-presses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brief: brief.trim(), controller: `👤 ${ctrl}` }),
+      });
+      if (r.ok) {
+        toast(`🚨 HOLD THE PRESSES launched (#${r.tasklist?.id}) · ${r.stashed_count || 0} task(s) stashed!`);
+        document.querySelector('.tab[data-rtab="tasklists"]')?.click();
+        await refreshState();
+      } else {
+        toast(r.error || 'Could not trigger Hold the Presses');
+      }
+    }
+
+    function renderTasklists(force = false) {
+      const tls = state.data?.tasklists || [];
+      const teams = (state.data?.teams || []).filter(t => !t.parked);
+      const sel = $('tlTeamSel');
+      if (sel && document.activeElement !== sel) {
+        const prev = sel.value;
+        const opts = teams.map(t => `<option value="${esc(t.team_id)}">✈ ${esc(t.label)}</option>`).join('') + `<option value="">Any Idle Bay</option>`;
+        if (sel.dataset.lastOpts !== opts) {
+          sel.innerHTML = opts;
+          sel.dataset.lastOpts = opts;
+          if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+        }
+      }
+      const activeN = tls.filter(t => t.status === 'active' || t.status === 'stashed').length;
+      const badge = $('activeTasklistsBadge');
+      if (badge) badge.textContent = activeN ? `(${activeN})` : '';
+
+      const listEl = $('tasklistsList');
+      if (!listEl) return;
+      const sig = JSON.stringify(tls.map(t => [t.id, t.status, t.done_steps, t.total_steps, (t.items || []).map(i => [i.id, i.status, i.assigned_bay, i.result_ref])]));
+      if (!force && state.lastTasklistsKey === sig) return;
+      state.lastTasklistsKey = sig;
+
+      if (!tls.length) {
+        listEl.innerHTML = '<div class="empty">No Team Tasklists yet. Paste multi-step assignments above (e.g. <code>@ai-researcher: ...</code>) or click <b>🚨 HTP</b> on any Team Deck for a breaking priority interrupt!</div>';
+        return;
+      }
+      const iconFor = (st) => st === 'done' ? '✅' : (st === 'in_flight' ? '🛫' : (st === 'waiting_gate' ? '🚦' : (st === 'stashed' ? '📥' : (st === 'error' ? '❌' : '⬜'))));
+      listEl.innerHTML = tls.map(t => {
+        const stColor = t.is_htp && t.status === 'active' ? 'var(--red)' : (t.status === 'active' ? 'var(--green)' : (t.status === 'stashed' ? 'var(--amber)' : 'var(--muted)'));
+        const borderCol = t.is_htp && t.status === 'active' ? 'rgba(248,113,113,.6)' : (t.status === 'stashed' ? 'rgba(251,191,36,.5)' : 'var(--border)');
+        const itemsHtml = (t.items || []).map(it => `
+          <div style="display:flex;align-items:flex-start;gap:6px;padding:4px 0;border-top:1px solid rgba(148,163,184,.1);font-size:11px">
+            <span>${iconFor(it.status)}</span>
+            <div style="flex:1;min-width:0">
+              <div><b style="color:var(--cyan);font-family:var(--mono);font-size:10px">#${it.seq} @${esc(it.assigned_bay)}</b> ${esc(it.title)}</div>
+              <div style="font-family:var(--mono);font-size:9.5px;color:var(--muted)">
+                ${esc(it.status)}${it.depends_on_seq ? ` · after #${it.depends_on_seq}` : ''}${it.result_ref ? ` · ref: ${esc(it.result_ref)}` : ''}${it.notes ? ` · ${esc(it.notes.slice(0, 90))}` : ''}
+              </div>
+            </div>
+            ${it.status === 'waiting_gate' ? `<button class="btn-xs btn-elaborate" data-tl-cleargate="${it.id}">▸ Clear Gate</button>` : ''}
+          </div>
+        `).join('');
+        return `
+          <div class="card-item" style="margin-bottom:8px;border-color:${borderCol}">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px">
+              <span class="tag" style="color:${stColor};border-color:${borderCol};font-weight:700">${t.is_htp ? '🚨 HTP' : '📋'} #${t.id} · ${esc(t.status.toUpperCase())}</span>
+              <b style="font-size:11.5px;flex:1">${esc(t.title)}</b>
+              <span style="font-family:var(--mono);font-size:10px;color:var(--muted)">${t.done_steps}/${t.total_steps}</span>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:5px;align-items:center">
+              ${t.team_id ? `<span class="tag" style="font-size:9.5px">✈ ${esc(t.team_id)}</span>` : ''}
+              <span style="font-size:10px;color:var(--muted)">by ${esc(t.created_by || 'ATC')}</span>
+              <div style="margin-left:auto;display:flex;gap:4px">
+                ${t.status === 'active' ? `<button class="btn-xs" data-tl-act="pause" data-tl-id="${t.id}">⏸ Pause</button>` : ''}
+                ${t.status === 'active' ? `<button class="btn-xs" data-tl-act="stash" data-tl-id="${t.id}">📥 Stash</button>` : ''}
+                ${(t.status === 'paused' || t.status === 'stashed') ? `<button class="btn-xs btn-encourage" data-tl-act="resume" data-tl-id="${t.id}">▶ Resume</button>` : ''}
+                ${(t.status !== 'completed' && t.status !== 'cancelled') ? `<button class="btn-xs btn-danger" data-tl-act="cancel" data-tl-id="${t.id}">✕</button>` : ''}
+              </div>
+            </div>
+            ${itemsHtml}
+          </div>
+        `;
+      }).join('');
+
+      listEl.querySelectorAll('[data-tl-act]').forEach(btn => {
+        btn.onclick = async () => {
+          const r = await api(`/api/tasklists/${btn.dataset.tlId}/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: btn.dataset.tlAct }),
+          });
+          if (r.ok) { toast(`Tasklist #${btn.dataset.tlId} → ${r.status}`); await refreshState(); renderTasklists(true); }
+        };
+      });
+      listEl.querySelectorAll('[data-tl-cleargate]').forEach(btn => {
+        btn.onclick = async () => {
+          const r = await api(`/api/tasklists/item/${btn.dataset.tlCleargate}/clear-gate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
+          if (r.ok) { toast('🚦 Gate cleared — step launching!'); await refreshState(); renderTasklists(true); }
+        };
+      });
+    }
+
+    $('createTasklistBtn').onclick = async () => {
+      const steps_text = ($('tlStepsInp').value || '').trim();
+      if (!steps_text) return toast('Enter at least one step line first');
+      const title = ($('tlTitleInp').value || '').trim() || steps_text.split('\n')[0].slice(0, 60);
+      const team_id = $('tlTeamSel').value || '';
+      const ctrl = ($('chatHandle')?.value || 'Managing Editor').trim();
+      const r = await api('/api/tasklists', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ team_id, title, steps_text, created_by: `👤 ${ctrl}` }),
+      });
+      if (r.ok) {
+        $('tlTitleInp').value = '';
+        $('tlStepsInp').value = '';
+        toast(`📋 Launched Tasklist #${r.tasklist?.id} (${r.tasklist?.total_steps || 0} steps)!`);
+        await refreshState();
+        renderTasklists(true);
+      } else {
+        toast(r.error || 'Could not create tasklist');
+      }
+    };
+    $('createHtpBtn').onclick = async () => {
+      const steps_text = ($('tlStepsInp').value || '').trim();
+      const title = ($('tlTitleInp').value || '').trim();
+      const team_id = $('tlTeamSel').value || ((state.data?.teams || []).find(t => !t.parked)?.team_id) || 'ai-newsroom';
+      if (!steps_text && !title) return triggerHoldThePressesUi(team_id);
+      const ctrl = ($('chatHandle')?.value || 'Managing Editor').trim();
+      const r = await api(`/api/team/${encodeURIComponent(team_id)}/hold-the-presses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brief: title || steps_text.split('\n')[0], steps_text, controller: `👤 ${ctrl}` }),
+      });
+      if (r.ok) {
+        $('tlTitleInp').value = '';
+        $('tlStepsInp').value = '';
+        toast(`🚨 HOLD THE PRESSES launched (#${r.tasklist?.id}) · ${r.stashed_count || 0} stashed!`);
+        await refreshState();
+        renderTasklists(true);
+      } else {
+        toast(r.error || 'Could not launch Hold the Presses');
+      }
+    };
 
     // Dock Agent form
     $('toggleDockFormBtn').onclick = () => $('dockForm').classList.toggle('open');

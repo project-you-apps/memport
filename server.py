@@ -603,7 +603,42 @@ CREATE TABLE IF NOT EXISTS ambient_state (
     updated_at           TEXT NOT NULL,
     PRIMARY KEY (channel, bay_id)
 );
+
+CREATE TABLE IF NOT EXISTS tasklists (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    team_id TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    priority INTEGER NOT NULL DEFAULT 1,
+    is_htp INTEGER NOT NULL DEFAULT 0,
+    stashed_brief TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'Managing Editor',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasklist_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tasklist_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    assigned_bay TEXT NOT NULL DEFAULT 'any',
+    depends_on_seq INTEGER NOT NULL DEFAULT 0,
+    hold_gate INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result_ref TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasklist_items_tl ON tasklist_items(tasklist_id, seq);
 """
+
+MEMORY_APERTURES: dict[str, dict[str, Any]] = {
+    "laser": {"label": "🎯 Laser (top-3)", "top_k": 3, "hot_k": 5},
+    "balanced": {"label": "⚖ Balanced (top-6)", "top_k": 6, "hot_k": 8},
+    "deep": {"label": "🔭 Deep Dive (top-12)", "top_k": 12, "hot_k": 15},
+}
 
 CF_MODELS: list[str] = [
     "cf/@cf/meta/llama-3.1-8b-instruct-fast",
@@ -701,6 +736,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
             ("tools_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("local_only", "INTEGER NOT NULL DEFAULT 0"),
             ("auto_dispatch", "INTEGER NOT NULL DEFAULT 1"),
+            ("active_controller", "TEXT NOT NULL DEFAULT ''"),
+            ("aperture", "TEXT NOT NULL DEFAULT 'balanced'"),
         ]
         for col, ddl in migrations:
             if col not in cols:
@@ -731,6 +768,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 conn.execute(f"ALTER TABLE hangar ADD COLUMN {col} {ddl}")
 
         now = utc_now()
+        # Startup orphan recovery: any bay left IN_FLIGHT/HOLDING or tasklist item left in_flight across a restart is cleanly reset
+        conn.execute(
+            "UPDATE tasklist_items SET status = 'pending', notes = 'Recovered after server restart', updated_at = ? WHERE status = 'in_flight'",
+            (now,),
+        )
         # Seed default scoped Resources & Connectors if empty
         if conn.execute("SELECT COUNT(*) FROM resources").fetchone()[0] == 0:
             seed_resources = [
@@ -3130,10 +3172,13 @@ def _execute_bay_flight(
     team_id: str = "",
     cycle_id: str = "",
     upgrade_on_retry: bool = False,
+    controller: str = "",
+    tasklist_item_id: int | None = None,
 ) -> None:
     t_start = time.monotonic()
     acked_cue_ids: list[int] = []
     ticket: dict[str, Any] | None = None
+    eff_controller = (controller or "👤 Managing Editor").strip()[:60]
     try:
         with _DB_LOCK, get_db() as conn:
             bay_row = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
@@ -3186,13 +3231,15 @@ def _execute_bay_flight(
             bay_id,
             status="IN_FLIGHT",
             agent_id=agent_id,
+            active_controller=eff_controller,
             ticker=f"Preflight: gathering carts & cues ({model} · {fuel_preset} {num_predict} tok)...",
         )
         append_flight_log(
             bay_id,
             "TAKEOFF",
-            f"Flight launched with {model} (role={role}, cart={cart_id}, fuel={fuel_preset}/{num_predict}tok"
+            f"Flight launched with {model} (role={role}, cart={cart_id}, fuel={fuel_preset}/{num_predict}tok, controller={eff_controller}"
             + (f", team={team_id}" if team_id else "")
+            + (f", step_id={tasklist_item_id}" if tasklist_item_id else "")
             + ")",
         )
 
@@ -3272,28 +3319,31 @@ def _execute_bay_flight(
                 record_hot_touch(bay_id, team_shared_cart, 0, "Read shared team blackboard")
                 hot_topics.append(team_shared_cart)
 
-        # Targeted Semantic Episodic Recall via Membot membox_search (prevents prompt bloat as carts grow!)
+        # Targeted Semantic Episodic Recall via Membot membox_search (respects per-bay Memory Aperture: Laser / Balanced / Deep Dive!)
         # Skipped on casual/ambient Meeting Room banter so yesterday's threads don't drag a fresh topic backwards.
+        ap_key = str(bay.get("aperture") or "balanced").strip().lower()
+        ap_cfg = MEMORY_APERTURES.get(ap_key, MEMORY_APERTURES["balanced"])
+        ap_top_k = int(ap_cfg["top_k"])
         if "membox_read" in bay_tools and cue_lines and ((not is_chat_reply) or (chat_wants_archive and not is_ambient_turn)):
             q_seed = re.sub(r"\[[^\]]+\]", "", " ".join(cue_lines[:2])).strip()[:160]
             if len(q_seed) >= 12 and resolve_cart_file(cart_id):
                 try:
-                    sr = BRIDGE.search_membox(cart_id, q_seed, top_k=3)
+                    sr = BRIDGE.search_membox(cart_id, q_seed, top_k=ap_top_k)
                     shits = [h for h in (sr.get("hits") or []) if float(h.get("score") or 0) >= 0.42]
                     if shits:
                         recall_lines = []
-                        for h in shits[:3]:
+                        for h in shits[:ap_top_k]:
                             why_s = f" | Why: {h['reasoning'][:140]}" if h.get("reasoning") else ""
                             recall_lines.append(
                                 f"- [{cart_id}#{h['idx']} · score={h['score']} · by {h.get('agent_id') or 'agent'}{why_s}]\n  {str(h.get('text') or '')[:420]}"
                             )
                             record_hot_touch(bay_id, cart_id, int(h["idx"]), str(h.get("text") or "")[:120])
                         context_blocks.append(
-                            f"=== SEMANTIC EPISODIC RECALL ({cart_id} · top-{len(shits)} via membox_search) ===\n"
+                            f"=== SEMANTIC EPISODIC RECALL ({cart_id} · aperture={ap_key} · top-{len(shits)} via membox_search) ===\n"
                             + "\n".join(recall_lines)
                         )
-                        append_flight_log(bay_id, "EPISODIC_RECALL", f"Semantic recall on '{cart_id}' matched {len(shits)} passage(s) (top={shits[0]['score']})")
-                        hot_topics.append("episodic-recall")
+                        append_flight_log(bay_id, "EPISODIC_RECALL", f"Semantic recall on '{cart_id}' (aperture={ap_key}, k={ap_top_k}) matched {len(shits)} passage(s) (top={shits[0]['score']})")
+                        hot_topics.append(f"aperture:{ap_key}")
                 except Exception:
                     pass
 
@@ -4009,9 +4059,11 @@ def _execute_bay_flight(
         elif is_chat_reply and chat_origin_chan:
             _advance_ambient_cursor(chat_origin_chan, bay_id, posted_mid)
 
-        # Deterministic Team Relay continuation (skip on casual Chat @mentions!)
+        # Deterministic Team Relay continuation (skip on casual Chat @mentions or Tasklist-driven steps!)
+        if tasklist_item_id is not None:
+            _complete_tasklist_item(tasklist_item_id, result_ref=result_ref or f"{bay_id}:landed", notes=f"Completed by {bay_id} ({model}) in {elapsed_total}s")
         eff_team_id = team_id or (bay.get("team_id") or "")
-        if eff_team_id and not is_chat_reply:
+        if eff_team_id and not is_chat_reply and tasklist_item_id is None:
             _advance_team_relay(
                 finished_bay_id=bay_id,
                 team_id=eff_team_id,
@@ -4038,6 +4090,11 @@ def _execute_bay_flight(
                         "UPDATE tickets SET status = 'open', claimed_by = '', updated_at = ? WHERE id = ? AND status = 'claimed'",
                         (rb_now, ticket["id"]),
                     )
+                if tasklist_item_id is not None:
+                    conn.execute(
+                        "UPDATE tasklist_items SET status = 'error', notes = ?, updated_at = ? WHERE id = ?",
+                        (f"Flight error on {bay_id}: {str(exc)[:220]}", rb_now, tasklist_item_id),
+                    )
                 conn.commit()
         except Exception:
             pass
@@ -4056,6 +4113,33 @@ def _execute_bay_flight(
                     conn.commit()
             except Exception:
                 pass
+        # Phase 1 Mayday Recovery Ticket (v0.9.0): spawn a scoped RED ticket so any healthy teammate can grab the baton!
+        mayday_tid = 0
+        try:
+            is_amb_err = bool("is_ambient_turn" in locals() and is_ambient_turn)
+            if not is_amb_err:
+                m_now = utc_now()
+                m_role = (bay.get("role") if "bay" in locals() and isinstance(bay, dict) else "any") or "any"
+                m_cart = (bay.get("cart_id") if "bay" in locals() and isinstance(bay, dict) else bay_id) or bay_id
+                m_body = (
+                    f"[MAYDAY RECOVERY · EXCLUDE_BAY:{bay_id}]\n"
+                    f"Failed Bay: {bay_id} (team={eff_err_tid or 'solo'}, cart={m_cart})\n"
+                    f"Error: {str(exc)[:280]}\n"
+                    f"Original Mission:\n{(mission or '(default stage deliverable)')[:900]}"
+                )
+                with _DB_LOCK, get_db() as conn:
+                    cur_m = conn.execute(
+                        """
+                        INSERT INTO tickets (title, body, capability, condition, status, created_by, claimed_by, result_ref, created_at, updated_at)
+                        VALUES (?, ?, ?, 'red', 'open', 'Mayday Recovery', '', ?, ?, ?)
+                        """,
+                        (f"🚑 [MAYDAY] Recover failed flight for {bay_id}", m_body, m_role, m_cart, m_now, m_now),
+                    )
+                    mayday_tid = int(cur_m.lastrowid or 0)
+                    conn.commit()
+                append_flight_log(bay_id, "MAYDAY_TICKET", f"Spawned Recovery Job Ticket #{mayday_tid} so a healthy teammate can pick up the baton.", level="WARN")
+        except Exception:
+            pass
         try:
             err_chan = (
                 (chat_origin_chan if "chat_origin_chan" in locals() and chat_origin_chan else "")
@@ -4064,10 +4148,11 @@ def _execute_bay_flight(
             )
             avail = list_ollama_models(ollama_url)
             sugg = " / ".join(avail[:2]) if avail else "an installed Ollama model"
+            md_note = f" Spawned **Recovery Job Ticket #{mayday_tid}** so any healthy teammate can pick up the task!" if mayday_tid else ""
             post_chat_message(
                 err_chan,
                 "Flight Control",
-                f"⚠️ **{bay_id}** hit a flight error: `{str(exc)[:180]}` — click **↻ Retry Flight** on its bay card (or switch to `{sugg}` in its floating palette `❐`!).",
+                f"🚑 **[MAYDAY] {bay_id}** hit a flight error: `{str(exc)[:180]}` — click **↻ Retry Flight** on its bay card (or switch to `{sugg}` in its floating palette `❐`!).{md_note}",
                 sender_kind="system",
             )
         except Exception:
@@ -4314,24 +4399,36 @@ def launch_bay_flight(
     override_hold: bool = False,
     confirm_tower: bool = False,
     upgrade_on_retry: bool = False,
+    controller: str = "",
+    tasklist_item_id: int | None = None,
 ) -> tuple[bool, str]:
     if _is_tower_bay(bay_id) and not confirm_tower:
         return False, f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
     if _GLOBAL_HOLD.is_set() and not override_hold:
         return False, "Master HOLD ALL is active — release HOLD ALL in the ATC bar to clear takeoffs."
+    eff_ctrl = (controller or "👤 Managing Editor").strip()[:60]
     with _FLIGHTS_LOCK:
         existing = _ACTIVE_FLIGHTS.get(bay_id)
         if existing and existing.is_alive():
-            return False, f"Bay '{bay_id}' is already IN_FLIGHT."
+            cur_ctrl = ""
+            try:
+                with _DB_LOCK, get_db() as conn:
+                    r_c = conn.execute("SELECT active_controller FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+                    cur_ctrl = (r_c["active_controller"] or "") if r_c else ""
+            except Exception:
+                pass
+            if cur_ctrl and cur_ctrl != eff_ctrl:
+                return False, f"Collision Guard: Bay '{bay_id}' is currently IN_FLIGHT under {cur_ctrl} — queue a steering note or wait for landing."
+            return False, f"Bay '{bay_id}' is already IN_FLIGHT ({cur_ctrl or eff_ctrl})."
         t = threading.Thread(
             target=_execute_bay_flight,
-            args=(bay_id, mission, ticket_id, ollama_url, num_predict_override, team_id, cycle_id, upgrade_on_retry),
+            args=(bay_id, mission, ticket_id, ollama_url, num_predict_override, team_id, cycle_id, upgrade_on_retry, eff_ctrl, tasklist_item_id),
             daemon=True,
             name=f"pilot-{bay_id}",
         )
         _ACTIVE_FLIGHTS[bay_id] = t
         t.start()
-    return True, f"Bay '{bay_id}' cleared for takeoff!"
+    return True, f"Bay '{bay_id}' cleared for takeoff ({eff_ctrl})!"
 
 
 def launch_team_cycle(
@@ -4473,6 +4570,8 @@ def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                             continue
                         if str(b.get("model", "")).startswith("external/"):
                             continue
+                        if f"EXCLUDE_BAY:{b['bay_id']}" in str(t.get("body") or ""):
+                            continue
                         caps = {c.strip().lower() for c in (b.get("capabilities") or "").split(",") if c.strip()}
                         if req_cap in ("any", "general") or req_cap in caps or req_cap == (b.get("role") or "").lower():
                             cur = conn.execute(
@@ -4486,7 +4585,7 @@ def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                 conn.commit()
             for bid, tid in claimed_pairs:
                 append_flight_log(bid, "AUTO_CLAIM", f"Self-claimed Job Ticket #{tid}")
-                launch_bay_flight(bid, ticket_id=tid, ollama_url=ollama_url)
+                launch_bay_flight(bid, ticket_id=tid, ollama_url=ollama_url, controller="⚙ Auto-Claim")
         except Exception:
             pass
 
@@ -4862,7 +4961,440 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                         f"3. Do NOT repeat the article title, do NOT emit `[ELABORATE]`/`[ENCOURAGE]` tags, and do NOT pile on kitchen-sink subtopics.\n"
                         f"4. If the point is naturally settled, reply with ONLY `[PASS]` (exact token, no other words) as a respectful nod."
                     )
-                launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url)
+                launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url, controller="🤖 Ambient Room")
+        except Exception:
+            pass
+
+
+def parse_tasklist_steps(
+    steps_text: str = "",
+    raw_items: list[dict[str, Any]] | None = None,
+    team_stage_order: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Parse structured or multi-line assignment steps ('@ai-researcher: ...' or '[gate] @ai-journalist: ...')."""
+    parsed: list[dict[str, Any]] = []
+    if isinstance(raw_items, list) and raw_items:
+        for idx, it in enumerate(raw_items, 1):
+            if not isinstance(it, dict):
+                continue
+            title = str(it.get("title") or "").strip()
+            if not title:
+                continue
+            parsed.append({
+                "seq": int(it.get("seq") or idx),
+                "title": title[:400],
+                "assigned_bay": str(it.get("assigned_bay") or "any").strip().lstrip("@") or "any",
+                "depends_on_seq": max(0, int(it.get("depends_on_seq") or 0)),
+                "hold_gate": 1 if it.get("hold_gate") else 0,
+            })
+        return parsed
+
+    seq = 0
+    for raw_ln in (steps_text or "").splitlines():
+        ln = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", raw_ln).strip()
+        if not ln:
+            continue
+        seq += 1
+        hold_gate = 0
+        if re.search(r"\[gate\]", ln, re.I):
+            hold_gate = 1
+            ln = re.sub(r"\[gate\]", "", ln, flags=re.I).strip()
+        dep_seq = 0
+        m_dep = re.search(r"\[after\s*#?(\d+)\]", ln, re.I)
+        if m_dep:
+            dep_seq = int(m_dep.group(1))
+            ln = re.sub(r"\[after\s*#?\d+\]", "", ln, flags=re.I).strip()
+        elif seq > 1 and not re.search(r"\[parallel\]", ln, re.I):
+            dep_seq = seq - 1
+        ln = re.sub(r"\[parallel\]", "", ln, flags=re.I).strip()
+
+        assigned = "any"
+        m_asg = re.match(r"^@([a-zA-Z0-9._-]+)\s*[:\-–—]?\s*(.+)$", ln)
+        if m_asg:
+            assigned = m_asg.group(1).strip()
+            ln = m_asg.group(2).strip()
+        elif team_stage_order and seq <= len(team_stage_order):
+            assigned = team_stage_order[seq - 1]
+        if ln:
+            parsed.append({
+                "seq": seq,
+                "title": ln[:400],
+                "assigned_bay": assigned,
+                "depends_on_seq": dep_seq,
+                "hold_gate": hold_gate,
+            })
+    return parsed
+
+
+def list_tasklists_payload(team_id: str = "", limit: int = 25) -> list[dict[str, Any]]:
+    with _DB_LOCK, get_db() as conn:
+        if team_id:
+            tls = [dict(r) for r in conn.execute("SELECT * FROM tasklists WHERE team_id = ? ORDER BY priority ASC, id DESC LIMIT ?", (team_id, limit)).fetchall()]
+        else:
+            tls = [dict(r) for r in conn.execute("SELECT * FROM tasklists ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'stashed' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, priority ASC, id DESC LIMIT ?", (limit,)).fetchall()]
+        if not tls:
+            return []
+        ids = [int(t["id"]) for t in tls]
+        placeholders = ",".join("?" for _ in ids)
+        items_by_tl: dict[int, list[dict[str, Any]]] = {}
+        for ir in conn.execute(f"SELECT * FROM tasklist_items WHERE tasklist_id IN ({placeholders}) ORDER BY seq ASC, id ASC", ids).fetchall():
+            d = dict(ir)
+            items_by_tl.setdefault(int(d["tasklist_id"]), []).append(d)
+    out = []
+    for t in tls:
+        t_items = items_by_tl.get(int(t["id"]), [])
+        done_n = sum(1 for x in t_items if x["status"] == "done")
+        out.append({
+            **t,
+            "is_htp": bool(t.get("is_htp")),
+            "items": t_items,
+            "total_steps": len(t_items),
+            "done_steps": done_n,
+        })
+    return out
+
+
+def create_tasklist(
+    team_id: str,
+    title: str,
+    *,
+    steps_text: str = "",
+    raw_items: list[dict[str, Any]] | None = None,
+    priority: int = 1,
+    is_htp: bool = False,
+    created_by: str = "Managing Editor",
+    auto_start: bool = True,
+) -> dict[str, Any]:
+    now = utc_now()
+    stage_order: list[str] = []
+    if team_id:
+        with _DB_LOCK, get_db() as conn:
+            tr = conn.execute("SELECT stage_order_json FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+            if tr:
+                try:
+                    stage_order = json.loads(tr["stage_order_json"] or "[]")
+                except Exception:
+                    stage_order = []
+    steps = parse_tasklist_steps(steps_text=steps_text, raw_items=raw_items, team_stage_order=stage_order)
+    if not steps:
+        raise ValueError("Tasklist needs at least one step.")
+    status = "active" if auto_start else "paused"
+    with _DB_LOCK, get_db() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO tasklists (team_id, title, status, priority, is_htp, stashed_brief, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, '', ?, ?, ?)
+            """,
+            (team_id, title.strip()[:160], status, int(priority), 1 if is_htp else 0, (created_by or "Managing Editor")[:60], now, now),
+        )
+        tl_id = int(cur.lastrowid or 0)
+        for st in steps:
+            conn.execute(
+                """
+                INSERT INTO tasklist_items (tasklist_id, seq, title, assigned_bay, depends_on_seq, hold_gate, status, result_ref, notes, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', '', '', ?)
+                """,
+                (tl_id, st["seq"], st["title"], st["assigned_bay"], st["depends_on_seq"], st["hold_gate"], now),
+            )
+        conn.commit()
+    return next((x for x in list_tasklists_payload(limit=30) if x["id"] == tl_id), {"id": tl_id, "title": title, "status": status})
+
+
+def trigger_hold_the_presses(
+    team_id: str,
+    brief: str,
+    *,
+    steps_text: str = "",
+    raw_items: list[dict[str, Any]] | None = None,
+    created_by: str = "Managing Editor",
+) -> dict[str, Any]:
+    """Preemptive Hold the Presses! Stash current team work into Pending/Stash, launch Priority-0 breaking tasklist."""
+    now = utc_now()
+    stashed_count = 0
+    stage_order: list[str] = []
+    team_label = team_id
+    with _DB_LOCK, get_db() as conn:
+        tr = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+        if not tr:
+            raise ValueError(f"Team '{team_id}' not found.")
+        team = dict(tr)
+        if int(team.get("parked") or 0):
+            raise ValueError(f"Team '{team['label']}' is parked in the Team Hangar — roll it out first!")
+        team_label = team["label"]
+        try:
+            stage_order = json.loads(team.get("stage_order_json") or "[]")
+        except Exception:
+            stage_order = []
+
+        # 1. Stash any currently active/paused tasklists for this team
+        cur_s = conn.execute(
+            "UPDATE tasklists SET status = 'stashed', updated_at = ? WHERE team_id = ? AND status IN ('active', 'paused')",
+            (now, team_id),
+        )
+        stashed_count += cur_s.rowcount
+        conn.execute(
+            """
+            UPDATE tasklist_items SET status = 'stashed', updated_at = ?
+             WHERE tasklist_id IN (SELECT id FROM tasklists WHERE team_id = ? AND status = 'stashed')
+               AND status IN ('pending', 'waiting_gate')
+            """,
+            (now, team_id),
+        )
+
+        # 2. If the team had an in-progress ad-hoc cycle, snapshot it into a stashed tasklist too so nothing is lost!
+        if team.get("status") in ("RUNNING", "HOLDING") and (team.get("last_brief") or "").strip():
+            cur_sb = conn.execute(
+                """
+                INSERT INTO tasklists (team_id, title, status, priority, is_htp, stashed_brief, created_by, created_at, updated_at)
+                VALUES (?, ?, 'stashed', 1, 0, ?, ?, ?, ?)
+                """,
+                (team_id, f"📥 Stashed Cycle: {(team.get('last_brief') or '')[:90]}", team.get("last_brief") or "", created_by[:60], now, now),
+            )
+            sb_tl_id = int(cur_sb.lastrowid or 0)
+            for idx, bid in enumerate(stage_order, 1):
+                conn.execute(
+                    """
+                    INSERT INTO tasklist_items (tasklist_id, seq, title, assigned_bay, depends_on_seq, hold_gate, status, result_ref, notes, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 0, 'stashed', '', 'Auto-stashed by Hold the Presses!', ?)
+                    """,
+                    (sb_tl_id, idx, f"Resume {bid}: {(team.get('last_brief') or '')[:260]}", bid, idx - 1, now),
+                )
+            stashed_count += 1
+            conn.execute(
+                "UPDATE teams SET status = 'IDLE', pending_bay_id = '', active_cycle_id = '', locked_by = '', updated_at = ? WHERE team_id = ?",
+                (now, team_id),
+            )
+        conn.commit()
+
+    # Pause Ambient chatter cleanly so HTP gets 100% of the runway
+    _AMBIENT_ABORTED_CHANNELS.add(team_id)
+    save_ambient_config(team_id, {"ambient_mode": "off", "consec_agent_turns": 0, "cooldown_until_ts": 0.0})
+
+    # Build rapid-response HTP steps (custom if provided, else chained across team stages)
+    eff_items = raw_items
+    if not eff_items and not (steps_text or "").strip():
+        eff_items = [
+            {
+                "seq": idx,
+                "title": f"[HOLD THE PRESSES — BREAKING] {brief.strip()[:300]}",
+                "assigned_bay": bid,
+                "depends_on_seq": idx - 1,
+                "hold_gate": 0,
+            }
+            for idx, bid in enumerate(stage_order or ["any"], 1)
+        ]
+
+    htp_tl = create_tasklist(
+        team_id=team_id,
+        title=f"🚨 HOLD THE PRESSES: {brief.strip()[:95]}",
+        steps_text=steps_text,
+        raw_items=eff_items,
+        priority=0,
+        is_htp=True,
+        created_by=created_by,
+        auto_start=True,
+    )
+    post_chat_message(
+        team_id,
+        "Flight Control",
+        f"🚨 **HOLD THE PRESSES! ({team_label})** — Breaking priority tasklist **#{htp_tl['id']}** launched by **{created_by}**: _{brief.strip()[:220]}_\n"
+        + (f"📥 Stashed `{stashed_count}` prior task(s) into the Pending/Stash folder — crew will automatically return to stashed work once HTP finishes (unless cleared)." if stashed_count else "Runway cleared immediately for breaking priority!"),
+        sender_kind="system",
+    )
+    return {"ok": True, "tasklist": htp_tl, "stashed_count": stashed_count}
+
+
+def resume_stashed_work(team_id: str) -> dict[str, Any]:
+    now = utc_now()
+    resumed_ids: list[int] = []
+    with _DB_LOCK, get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, title FROM tasklists WHERE team_id = ? AND status = 'stashed' ORDER BY id ASC",
+            (team_id,),
+        ).fetchall()
+        for r in rows:
+            resumed_ids.append(int(r["id"]))
+        if resumed_ids:
+            placeholders = ",".join("?" for _ in resumed_ids)
+            conn.execute(f"UPDATE tasklists SET status = 'active', updated_at = ? WHERE id IN ({placeholders})", [now] + resumed_ids)
+            conn.execute(f"UPDATE tasklist_items SET status = 'pending', updated_at = ? WHERE tasklist_id IN ({placeholders}) AND status = 'stashed'", [now] + resumed_ids)
+            conn.commit()
+    if resumed_ids:
+        post_chat_message(
+            team_id,
+            "Flight Control",
+            f"▶ **Resumed Stashed Work** (`{len(resumed_ids)}` tasklist{'s' if len(resumed_ids) != 1 else ''} popped back onto the active runway!).",
+            sender_kind="system",
+        )
+    return {"ok": True, "team_id": team_id, "resumed_ids": resumed_ids}
+
+
+def discard_stashed_work(team_id: str) -> dict[str, Any]:
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        cur = conn.execute(
+            "UPDATE tasklists SET status = 'cancelled', updated_at = ? WHERE team_id = ? AND status = 'stashed'",
+            (now, team_id),
+        )
+        cleared = cur.rowcount
+        conn.execute(
+            "UPDATE tasklist_items SET status = 'cancelled', updated_at = ? WHERE tasklist_id IN (SELECT id FROM tasklists WHERE team_id = ? AND status = 'cancelled') AND status = 'stashed'",
+            (now, team_id),
+        )
+        conn.commit()
+    if cleared:
+        post_chat_message(
+            team_id,
+            "Flight Control",
+            f"🗑 **Cleared Stash Folder** (`{cleared}` stashed tasklist{'s' if cleared != 1 else ''} discarded by controller).",
+            sender_kind="system",
+        )
+    return {"ok": True, "team_id": team_id, "cleared": cleared}
+
+
+def _complete_tasklist_item(item_id: int, *, result_ref: str = "", notes: str = "") -> None:
+    now = utc_now()
+    completed_tl: dict[str, Any] | None = None
+    auto_pop_tid = ""
+    with _DB_LOCK, get_db() as conn:
+        irow = conn.execute("SELECT * FROM tasklist_items WHERE id = ?", (item_id,)).fetchone()
+        if not irow:
+            return
+        tl_id = int(irow["tasklist_id"])
+        conn.execute(
+            "UPDATE tasklist_items SET status = 'done', result_ref = ?, notes = ?, updated_at = ? WHERE id = ?",
+            (result_ref[:200], notes[:300], now, item_id),
+        )
+        rem = conn.execute(
+            "SELECT COUNT(*) FROM tasklist_items WHERE tasklist_id = ? AND status NOT IN ('done', 'cancelled')",
+            (tl_id,),
+        ).fetchone()[0]
+        if rem == 0:
+            conn.execute("UPDATE tasklists SET status = 'completed', updated_at = ? WHERE id = ?", (now, tl_id))
+            trow = conn.execute("SELECT * FROM tasklists WHERE id = ?", (tl_id,)).fetchone()
+            if trow:
+                completed_tl = dict(trow)
+                if int(completed_tl.get("is_htp") or 0) and completed_tl.get("team_id"):
+                    has_stash = conn.execute(
+                        "SELECT COUNT(*) FROM tasklists WHERE team_id = ? AND status = 'stashed'",
+                        (completed_tl["team_id"],),
+                    ).fetchone()[0]
+                    if has_stash:
+                        auto_pop_tid = str(completed_tl["team_id"])
+        conn.commit()
+    if completed_tl:
+        chan = completed_tl.get("team_id") or "ai-newsroom"
+        badge = "🚨 **HOLD THE PRESSES Complete!**" if int(completed_tl.get("is_htp") or 0) else "✅ **Tasklist Complete!**"
+        post_chat_message(
+            chan,
+            "Flight Control",
+            f"{badge} Tasklist **#{completed_tl['id']}** (`{completed_tl['title']}`) finished all steps!",
+            sender_kind="system",
+        )
+    if auto_pop_tid:
+        resume_stashed_work(auto_pop_tid)
+
+
+def _tasklist_runner_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
+    """Gentle 4s SQLite runner for 📋 Team Tasklists & 🚨 Hold the Presses! (0 GPU / 0 neurons when idle)."""
+    while True:
+        time.sleep(4.0)
+        if _GLOBAL_HOLD.is_set():
+            continue
+        try:
+            launches: list[tuple[str, str, str, int, str]] = []
+            gate_notices: list[tuple[str, str]] = []
+            now = utc_now()
+            with _DB_LOCK, get_db() as conn:
+                active_tls = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM tasklists WHERE status = 'active' ORDER BY priority ASC, id ASC"
+                    ).fetchall()
+                ]
+                if not active_tls:
+                    continue
+                # If a team has an active Priority-0 HTP tasklist, skip its normal Priority-1 tasklists
+                htp_teams = {t["team_id"] for t in active_tls if int(t.get("is_htp") or 0) and t.get("team_id")}
+                idle_bays = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT bay_id, team_id, status, model FROM bays WHERE is_tower = 0 AND status IN ('READY', 'LANDED') ORDER BY slot ASC"
+                    ).fetchall()
+                    if not str(r["model"] or "").startswith("external/")
+                    and not (r["bay_id"] in _ACTIVE_FLIGHTS and _ACTIVE_FLIGHTS[r["bay_id"]].is_alive())
+                ]
+                idle_by_id = {b["bay_id"]: b for b in idle_bays}
+                claimed_bays_this_tick: set[str] = set()
+
+                for tl in active_tls:
+                    tid = tl.get("team_id") or ""
+                    is_htp = bool(tl.get("is_htp"))
+                    if (not is_htp) and tid and tid in htp_teams:
+                        continue
+                    items = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM tasklist_items WHERE tasklist_id = ? ORDER BY seq ASC, id ASC",
+                            (tl["id"],),
+                        ).fetchall()
+                    ]
+                    done_seqs = {int(x["seq"]) for x in items if x["status"] == "done"}
+                    for it in items:
+                        if it["status"] != "pending":
+                            continue
+                        dep = int(it.get("depends_on_seq") or 0)
+                        if dep > 0 and dep not in done_seqs:
+                            continue
+                        if int(it.get("hold_gate") or 0):
+                            conn.execute(
+                                "UPDATE tasklist_items SET status = 'waiting_gate', updated_at = ? WHERE id = ? AND status = 'pending'",
+                                (now, it["id"]),
+                            )
+                            gate_notices.append((tid or "ai-newsroom", f"🚦 **Tasklist #{tl['id']} Step {it['seq']} Held at Gate:** `{it['title'][:120]}` — click **Clear Gate** in 📋 Tasklists to launch!"))
+                            continue
+                        asg = (it.get("assigned_bay") or "any").strip()
+                        target_bay = ""
+                        if asg and asg.lower() != "any":
+                            if asg in idle_by_id and asg not in claimed_bays_this_tick:
+                                target_bay = asg
+                        else:
+                            for b in idle_bays:
+                                if b["bay_id"] in claimed_bays_this_tick:
+                                    continue
+                                if (not tid) or (b.get("team_id") == tid):
+                                    target_bay = b["bay_id"]
+                                    break
+                        if not target_bay:
+                            continue
+                        cur_u = conn.execute(
+                            "UPDATE tasklist_items SET status = 'in_flight', assigned_bay = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+                            (target_bay, now, it["id"]),
+                        )
+                        if cur_u.rowcount == 1:
+                            claimed_bays_this_tick.add(target_bay)
+                            ctrl = "🚨 Hold the Presses" if is_htp else f"📋 Tasklist #{tl['id']}"
+                            step_mission = f"[TASKLIST #{tl['id']} · STEP {it['seq']}/{len(items)} · {tl['title']}]\nAssignment: {it['title']}"
+                            launches.append((target_bay, step_mission, tid, int(it["id"]), ctrl))
+                conn.commit()
+            for ch, msg in gate_notices:
+                post_chat_message(ch, "Flight Control", msg, sender_kind="system")
+            for bid, sm, tid, item_id, ctrl in launches:
+                ok, err_m = launch_bay_flight(
+                    bid,
+                    mission=sm,
+                    team_id=tid,
+                    ollama_url=ollama_url,
+                    controller=ctrl,
+                    tasklist_item_id=item_id,
+                )
+                if not ok:
+                    with _DB_LOCK, get_db() as conn:
+                        conn.execute(
+                            "UPDATE tasklist_items SET status = 'pending', notes = ?, updated_at = ? WHERE id = ? AND status = 'in_flight'",
+                            (f"Deferred: {err_m[:140]}", utc_now(), item_id),
+                        )
+                        conn.commit()
         except Exception:
             pass
 
@@ -5551,6 +6083,8 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             "hold_gate": bool(b.get("hold_gate", 0)),
             "local_only": bool(b.get("local_only", 0)),
             "auto_dispatch": bool(b.get("auto_dispatch", 1)),
+            "active_controller": b.get("active_controller", ""),
+            "aperture": b.get("aperture", "balanced") or "balanced",
             "fuel_preset": fp,
             "num_predict": np_tok,
             "aircraft": classify_aircraft(b.get("model", DEFAULT_MODEL)),
@@ -5756,12 +6290,28 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
         if not t.get("parked"):
             ambient_rooms[t["team_id"]] = get_ambient_channel_status(t["team_id"])
 
+    all_tasklists = list_tasklists_payload(limit=30)
+    stashed_by_team: dict[str, int] = {}
+    active_htp_by_team: dict[str, int] = {}
+    for tl in all_tasklists:
+        tid_tl = tl.get("team_id") or ""
+        if tid_tl:
+            if tl.get("status") == "stashed":
+                stashed_by_team[tid_tl] = stashed_by_team.get(tid_tl, 0) + 1
+            elif tl.get("status") == "active" and tl.get("is_htp"):
+                active_htp_by_team[tid_tl] = int(tl["id"])
+    for t in teams:
+        t["stashed_count"] = stashed_by_team.get(t["team_id"], 0)
+        t["active_htp_id"] = active_htp_by_team.get(t["team_id"], 0)
+
     return {
         "server_time": utc_now(),
-        "version": "0.8.6",
+        "version": "0.9.0",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
+        "tasklists": all_tasklists,
+        "memory_apertures": MEMORY_APERTURES,
         "membot_url": BRIDGE.url,
         "membot_ok": not bool(membot_err),
         "membot_error": membot_err,
@@ -5975,7 +6525,12 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.6", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.0", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            return
+
+        if path == "/api/tasklists":
+            tid = qs.get("team_id", [""])[0].strip()
+            self._send_json({"ok": True, "tasklists": list_tasklists_payload(team_id=tid, limit=40)})
             return
 
         if path == "/api/chat/ambient":
@@ -6773,6 +7328,93 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": all(r.get("ok") for r in results), "created": results})
             return
 
+        # POST /api/team/<team_id>/hold-the-presses — Preemptive Priority-0 interrupt & stash current work!
+        m_htp = re.match(r"^/api/team/([^/]+)/hold-the-presses$", path)
+        if m_htp:
+            tid = urllib.parse.unquote(m_htp.group(1))
+            brief = str(body.get("brief") or "").strip()
+            if not brief:
+                self._send_json({"error": "Breaking brief is required for Hold the Presses!"}, 400)
+                return
+            try:
+                res = trigger_hold_the_presses(
+                    tid,
+                    brief,
+                    steps_text=str(body.get("steps_text") or ""),
+                    raw_items=body.get("items") if isinstance(body.get("items"), list) else None,
+                    created_by=str(body.get("controller") or body.get("principal") or "Managing Editor"),
+                )
+                self._send_json(res, 201)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/team/<team_id>/resume-stash & /discard-stash
+        m_rst = re.match(r"^/api/team/([^/]+)/resume-stash$", path)
+        if m_rst:
+            tid = urllib.parse.unquote(m_rst.group(1))
+            self._send_json(resume_stashed_work(tid))
+            return
+
+        m_dst = re.match(r"^/api/team/([^/]+)/discard-stash$", path)
+        if m_dst:
+            tid = urllib.parse.unquote(m_dst.group(1))
+            self._send_json(discard_stashed_work(tid))
+            return
+
+        # POST /api/tasklists — Create a multi-step Team/Agent Assignment Checklist
+        if path == "/api/tasklists":
+            tid = str(body.get("team_id") or "").strip()
+            title = str(body.get("title") or "").strip() or "Team Assignment Checklist"
+            try:
+                tl = create_tasklist(
+                    team_id=tid,
+                    title=title,
+                    steps_text=str(body.get("steps_text") or ""),
+                    raw_items=body.get("items") if isinstance(body.get("items"), list) else None,
+                    priority=int(body.get("priority") or 1),
+                    is_htp=bool(body.get("is_htp", False)),
+                    created_by=str(body.get("created_by") or body.get("controller") or "Managing Editor"),
+                    auto_start=bool(body.get("auto_start", True)),
+                )
+                self._send_json({"ok": True, "tasklist": tl}, 201)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/tasklists/<id>/action — pause | resume | stash | cancel
+        m_tla = re.match(r"^/api/tasklists/(\d+)/action$", path)
+        if m_tla:
+            tl_id = int(m_tla.group(1))
+            act = str(body.get("action") or "").strip().lower()
+            status_map = {"pause": "paused", "resume": "active", "start": "active", "stash": "stashed", "cancel": "cancelled"}
+            if act not in status_map:
+                self._send_json({"error": f"Unknown action '{act}'"}, 400)
+                return
+            new_st = status_map[act]
+            with _DB_LOCK, get_db() as conn:
+                conn.execute("UPDATE tasklists SET status = ?, updated_at = ? WHERE id = ?", (new_st, now, tl_id))
+                if new_st == "active":
+                    conn.execute("UPDATE tasklist_items SET status = 'pending', updated_at = ? WHERE tasklist_id = ? AND status IN ('stashed', 'error')", (now, tl_id))
+                elif new_st == "stashed":
+                    conn.execute("UPDATE tasklist_items SET status = 'stashed', updated_at = ? WHERE tasklist_id = ? AND status IN ('pending', 'waiting_gate')", (now, tl_id))
+                conn.commit()
+            self._send_json({"ok": True, "id": tl_id, "status": new_st})
+            return
+
+        # POST /api/tasklists/item/<id>/clear-gate — Release a per-step 🚦 Hold at Gate checkpoint!
+        m_tlg = re.match(r"^/api/tasklists/item/(\d+)/clear-gate$", path)
+        if m_tlg:
+            item_id = int(m_tlg.group(1))
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    "UPDATE tasklist_items SET hold_gate = 0, status = 'pending', updated_at = ? WHERE id = ? AND status = 'waiting_gate'",
+                    (now, item_id),
+                )
+                conn.commit()
+            self._send_json({"ok": True, "item_id": item_id, "status": "pending"})
+            return
+
         # POST /api/team/<team_id>/launch — launch a full Team cycle
         m_tl = re.match(r"^/api/team/([^/]+)/launch$", path)
         if m_tl:
@@ -7183,6 +7825,8 @@ class MemportHandler(BaseHTTPRequestHandler):
                 updates["local_only"] = 1 if body["local_only"] else 0
             if "auto_dispatch" in body:
                 updates["auto_dispatch"] = 1 if body["auto_dispatch"] else 0
+            if "aperture" in body and str(body["aperture"]).strip().lower() in MEMORY_APERTURES:
+                updates["aperture"] = str(body["aperture"]).strip().lower()
             if "fuel_preset" in body or "num_predict" in body:
                 fp, np_tok = resolve_fuel_tokens(body.get("fuel_preset"), body.get("num_predict"))
                 updates["fuel_preset"] = fp
@@ -7231,6 +7875,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                 override_hold=bool(body.get("override_hold", False)),
                 confirm_tower=confirm_tower,
                 upgrade_on_retry=bool(body.get("upgrade_on_retry", False)),
+                controller=str(body.get("controller") or "👤 Managing Editor"),
             )
             self._send_json({"ok": ok, "bay_id": bay_id, "message": msg}, 202 if ok else 409)
             return
@@ -7698,9 +8343,10 @@ def main() -> int:
     threading.Thread(target=_auto_claim_loop, args=(args.ollama_url,), daemon=True, name="auto-claim").start()
     threading.Thread(target=_scheduler_loop, args=(args.ollama_url,), daemon=True, name="flight-scheduler").start()
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
+    threading.Thread(target=_tasklist_runner_loop, args=(args.ollama_url,), daemon=True, name="tasklist-runner").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.6 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.9.0 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
