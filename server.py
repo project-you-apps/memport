@@ -1160,11 +1160,66 @@ def cf_account_masked() -> str:
     return "configured"
 
 
+_SIMULATE_CF_429 = False
+
+
+class CloudflareQuotaError(RuntimeError):
+    """Raised when Cloudflare Workers AI returns HTTP 429/402 or daily neuron exhaustion."""
+
+
+def _is_cf_quota_error(http_code: int, err_text: str) -> bool:
+    if http_code in (429, 402):
+        return True
+    low = (err_text or "").lower()
+    return any(
+        k in low
+        for k in (
+            "quota",
+            "neuron",
+            "rate limit",
+            "ratelimit",
+            "daily limit",
+            "free allocation",
+            "limit exceeded",
+            "too many requests",
+            "4006",
+            "3036",
+        )
+    )
+
+
+def estimate_cf_neurons(cf_model: str, prompt_tokens: int, completion_tokens: int) -> int:
+    """Model-weighted Cloudflare Workers AI neuron estimate (matches real 8B / 24B / 70B+ burn rates)."""
+    low = (cf_model or "").lower()
+    if any(k in low for k in ("120b", "70b", "deepseek-r1", "deepseek-v4")):
+        in_rate, out_rate, floor_n = 0.035, 0.180, 65
+    elif any(k in low for k in ("32b", "27b", "26b", "24b", "20b", "mistral-small", "gemma-4", "qwq")):
+        in_rate, out_rate, floor_n = 0.016, 0.080, 30
+    elif any(k in low for k in ("14b", "12b", "11b")):
+        in_rate, out_rate, floor_n = 0.010, 0.045, 18
+    else:
+        in_rate, out_rate, floor_n = 0.005, 0.025, 8
+    return max(floor_n, int((max(0, prompt_tokens) * in_rate) + (max(0, completion_tokens) * out_rate)))
+
+
+def estimate_cf_image_neurons(cf_model: str, steps: int = 4) -> int:
+    low = (cf_model or "").lower()
+    base = 250
+    if "flux-2-dev" in low:
+        base = 650
+    elif "flux-2" in low:
+        base = 320
+    elif "phoenix" in low or "stable-diffusion" in low:
+        base = 220
+    return max(100, int(base * (max(1, int(steps)) / 4.0)))
+
+
 def get_cf_settings() -> dict[str, Any]:
     defaults = {
         "auto_dispatch_enabled": True,
         "cf_soft_cap_pct": 90,
         "cf_offload_model": CF_DEFAULT_OFFLOAD_MODEL,
+        "cf_fallback_model": "auto",
     }
     try:
         with _DB_LOCK, get_db() as conn:
@@ -1178,7 +1233,7 @@ def get_cf_settings() -> dict[str, Any]:
                     defaults[k] = max(20, min(99, int(v)))
                 except ValueError:
                     pass
-            elif k == "cf_offload_model" and v.strip():
+            elif k in ("cf_offload_model", "cf_fallback_model") and v.strip():
                 defaults[k] = v.strip()
     except Exception:
         pass
@@ -1188,7 +1243,7 @@ def get_cf_settings() -> dict[str, Any]:
 def save_cf_settings(updates: dict[str, Any]) -> dict[str, Any]:
     now = utc_now()
     with _DB_LOCK, get_db() as conn:
-        for k in ("auto_dispatch_enabled", "cf_soft_cap_pct", "cf_offload_model"):
+        for k in ("auto_dispatch_enabled", "cf_soft_cap_pct", "cf_offload_model", "cf_fallback_model"):
             if k in updates and updates[k] is not None:
                 val = str(updates[k])
                 if k == "auto_dispatch_enabled":
@@ -1344,7 +1399,101 @@ def get_daily_neuron_usage() -> dict[str, Any]:
         "configured": cf_configured(),
         "account_masked": cf_account_masked(),
         "image_model": CF_IMAGE_MODEL,
+        "fallback_model": cfg.get("cf_fallback_model", "auto"),
+        "simulate_429_armed": _SIMULATE_CF_429,
+        "exhausted": used >= CF_DAILY_NEURON_LIMIT,
     }
+
+
+def mark_cf_quota_exhausted(reason: str = "") -> None:
+    """Pin today's neuron usage gauge at 100% so all subsequent flights route straight to fallback."""
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO neuron_usage (day_utc, neurons_est, calls_count, updated_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(day_utc)
+            DO UPDATE SET neurons_est = MAX(neurons_est, excluded.neurons_est),
+                          updated_at = excluded.updated_at
+            """,
+            (day, CF_DAILY_NEURON_LIMIT, now),
+        )
+        conn.commit()
+
+
+def reset_daily_neuron_usage() -> dict[str, Any]:
+    """Reset today's local neuron counter (useful after testing 429 failover)."""
+    global _SIMULATE_CF_429
+    _SIMULATE_CF_429 = False
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO neuron_usage (day_utc, neurons_est, calls_count, updated_at)
+            VALUES (?, 0, 0, ?)
+            ON CONFLICT(day_utc)
+            DO UPDATE SET neurons_est = 0, calls_count = 0, updated_at = excluded.updated_at
+            """,
+            (day, now),
+        )
+        conn.commit()
+    return get_daily_neuron_usage()
+
+
+def build_fallback_cascade(
+    primary_model: str,
+    *,
+    installed_models: list[str],
+    cf_exhausted: bool = False,
+    privacy_locked: bool = False,
+) -> list[str]:
+    """Ordered provider fallback chain preserving 100% of mission context on 429, outage, or empty output."""
+    cfg = get_cf_settings()
+    n_info = get_daily_neuron_usage()
+    cf_ok = bool(n_info.get("configured")) and not cf_exhausted and float(n_info.get("pct") or 0) < int(n_info.get("soft_cap_pct") or 90)
+    candidates: list[str] = []
+
+    def _add(m: str) -> None:
+        m = (m or "").strip()
+        if m and m != primary_model and m not in candidates:
+            candidates.append(m)
+
+    healthy_local = [m for m in installed_models if m != "qwen3:8b"] or list(installed_models)
+    pref_fb = (cfg.get("cf_fallback_model") or "auto").strip()
+    low_prim = (primary_model or "").lower()
+    is_heavy_cf = any(k in low_prim for k in ("120b", "70b", "32b", "27b", "26b", "24b", "mistral", "gemma-4", "deepseek"))
+
+    if primary_model.startswith("cf/"):
+        if cf_ok and not privacy_locked:
+            for alt_cf in (CF_DEFAULT_ANALYST_OFFLOAD, "cf/@cf/meta/llama-3.3-70b-instruct-fp8-fast", CF_DEFAULT_OFFLOAD_MODEL):
+                if alt_cf != primary_model:
+                    _add(alt_cf)
+                    break
+        if pref_fb and pref_fb != "auto" and pref_fb in healthy_local:
+            _add(pref_fb)
+        order = (
+            ("qwen2.5:14b", "gemma4:latest", "gemma3:27b", "hermes3:8b", "qwen2.5:7b", "llama3.1:8b")
+            if is_heavy_cf
+            else ("hermes3:8b", "qwen2.5:7b", "qwen2.5:14b", "gemma4:latest", "llama3.1:8b")
+        )
+        for m in order:
+            if m in healthy_local:
+                _add(m)
+        for m in healthy_local:
+            _add(m)
+    else:
+        if cf_ok and not privacy_locked:
+            _add(cfg.get("cf_offload_model") or CF_DEFAULT_OFFLOAD_MODEL)
+        for m in ("qwen2.5:14b", "gemma4:latest", "hermes3:8b", "qwen2.5:7b", "llama3.1:8b"):
+            if m in healthy_local:
+                _add(m)
+        for m in healthy_local:
+            _add(m)
+
+    return candidates[:3]
 
 
 def _record_cf_neurons(est_neurons: int) -> None:
@@ -1374,11 +1523,18 @@ def call_cloudflare_pilot(
     timeout: int = 120,
 ) -> tuple[str, str, dict[str, Any]]:
     """Call Cloudflare Workers AI OpenAI-compatible endpoint (bypasses local GPU lock for parallel flights!)."""
+    global _SIMULATE_CF_429
     account_id = os.environ.get("CF_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CF_API_TOKEN", "").strip()
     if not account_id or not api_token:
         raise RuntimeError(
             "Cloudflare Workers AI not configured yet. Set CF_ACCOUNT_ID and CF_API_TOKEN env vars before starting Memport."
+        )
+    if _SIMULATE_CF_429:
+        _SIMULATE_CF_429 = False
+        mark_cf_quota_exhausted("Simulated 429 test")
+        raise CloudflareQuotaError(
+            "[SIMULATED 429 TEST] Cloudflare Workers AI daily 10,000-neuron limit reached — triggering fallback cascade!"
         )
     cf_model = model[3:] if model.startswith("cf/") else model
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions"
@@ -1391,7 +1547,7 @@ def call_cloudflare_pilot(
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}", "User-Agent": "Proto-Memport/0.5"},
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_token}", "User-Agent": "Proto-Memport/0.8.4"},
         method="POST",
     )
     try:
@@ -1403,26 +1559,30 @@ def call_cloudflare_pilot(
             err_body = exc.read().decode("utf-8", errors="replace").strip()
         except Exception:
             pass
+        if _is_cf_quota_error(exc.code, err_body):
+            mark_cf_quota_exhausted(f"HTTP {exc.code}: {err_body[:160]}")
+            raise CloudflareQuotaError(f"Cloudflare Quota Exhausted (HTTP {exc.code}): {err_body or exc.reason}") from exc
         raise RuntimeError(f"Cloudflare HTTP {exc.code}: {err_body or exc.reason}") from exc
     dt = round(time.monotonic() - t0, 2)
     choice = (data.get("choices") or [{}])[0]
-    text = str((choice.get("message") or {}).get("content") or "").strip()
+    msg_obj = choice.get("message") or {}
+    text = str(msg_obj.get("content") or "").strip()
+    reasoning_text = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "").strip()
     usage = data.get("usage") or {}
     ptok = int(usage.get("prompt_tokens") or (len(prompt) // 4))
-    ctok = int(usage.get("completion_tokens") or (len(text) // 4))
-    # Rough conservative neuron estimate (~4 neurons / 1k input, ~20 / 1k output on 8B class)
-    est_neurons = max(5, int((ptok * 0.005) + (ctok * 0.025)))
+    ctok = int(usage.get("completion_tokens") or ((len(text) + len(reasoning_text)) // 4))
+    est_neurons = estimate_cf_neurons(cf_model, ptok, ctok)
     _record_cf_neurons(est_neurons)
     meta = {
         "elapsed_sec": dt,
         "prompt_eval_count": ptok,
         "eval_count": ctok,
         "done_reason": choice.get("finish_reason") or "stop",
-        "thinking_chars": 0,
+        "thinking_chars": len(reasoning_text),
         "provider": "cloudflare",
         "neurons_est": est_neurons,
     }
-    return text, "", meta
+    return text, reasoning_text, meta
 
 
 def call_cloudflare_image(
@@ -1465,6 +1625,9 @@ def call_cloudflare_image(
             err_body = exc.read().decode("utf-8", errors="replace").strip()
         except Exception:
             pass
+        if _is_cf_quota_error(exc.code, err_body):
+            mark_cf_quota_exhausted(f"Image HTTP {exc.code}: {err_body[:160]}")
+            raise CloudflareQuotaError(f"Cloudflare Image Quota Exhausted (HTTP {exc.code}): {err_body or exc.reason}") from exc
         raise RuntimeError(f"Cloudflare Image HTTP {exc.code}: {err_body or exc.reason}") from exc
 
     img_bytes = b""
@@ -1494,7 +1657,7 @@ def call_cloudflare_image(
     out_path = DRAFTS_DIR / fname
     out_path.write_bytes(img_bytes)
     dt = round(time.monotonic() - t0, 2)
-    est_neurons = 100
+    est_neurons = estimate_cf_image_neurons(cf_m, steps)
     _record_cf_neurons(est_neurons)
     return {
         "ok": True,
@@ -3490,30 +3653,101 @@ def _execute_bay_flight(
         wants_full_article = is_chat_reply and bool(re.search(r"\b(article|draft|post|full|again|paste|show)\b", mission, flags=re.I))
         eff_predict = min(num_predict, 2048 if wants_full_article else 1200) if is_chat_reply else num_predict
         flight_timeout = max(420, int(eff_predict * 0.25))
-        if is_cf:
-            update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Parallel cloud flight ({model} · {fuel_preset} {eff_predict} tok)...")
-            set_flight_progress(bay_id, phase="loading", pct=0, label=f"Cloudflare flight ({model})…", preview="")
-            response_text, thinking_text, meta = call_cloudflare_pilot(
-                user_prompt,
-                model=model,
-                system=system_prompt,
-                num_predict=eff_predict,
-                timeout=120,
-            )
-        else:
-            update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Thinking & generating ({model} · {fuel_preset} {eff_predict} tok)...")
-            response_text, thinking_text, meta = call_ollama_pilot(
-                user_prompt,
-                model=model,
-                system=system_prompt,
-                ollama_url=ollama_url,
-                num_ctx=chat_num_ctx,
-                num_predict=eff_predict,
-                timeout=flight_timeout,
-                progress_cb=lambda info: set_flight_progress(bay_id, **info),
-            )
-        if not response_text:
-            raise RuntimeError(f"{model} returned empty response (done_reason={meta.get('done_reason')})")
+
+        # Provider Fallback Cascade (v0.8.4): preserve 100% of assembled context if a provider hits 429/outage/empty!
+        privacy_locked_now = (
+            bool(bay.get("local_only"))
+            or ("repo_scan" in bay_tools)
+            or bool(cart_disk_meta.get("sealed"))
+            or bool(re.search(r"\b(user[\s_-]?only|pii|hipaa|confidential|private[\s_-]?key|secret)\b", mission or "", re.I))
+        )
+        orig_model = model
+        failover_note = ""
+        tried_models: list[str] = []
+        response_text, thinking_text, meta = "", "", {}
+        last_exc: Exception | None = None
+        cf_exhausted_now = False
+
+        for attempt_idx in range(3):
+            tried_models.append(model)
+            is_cf = model.startswith("cf/")
+            try:
+                if is_cf:
+                    update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Parallel cloud flight ({model} · {fuel_preset} {eff_predict} tok)...")
+                    set_flight_progress(bay_id, phase="loading", pct=0, label=f"Cloudflare flight ({model})…", preview="")
+                    response_text, thinking_text, meta = call_cloudflare_pilot(
+                        user_prompt,
+                        model=model,
+                        system=system_prompt,
+                        num_predict=eff_predict,
+                        timeout=120,
+                    )
+                else:
+                    if _OLLAMA_LOCK.locked():
+                        update_bay_fields(bay_id, status="HOLDING", ticker=f"Holding pattern — waiting for GPU ({model})...")
+                        set_flight_progress(bay_id, phase="holding", pct=0, label=f"Holding pattern — waiting for GPU ({model})…", preview="")
+                    update_bay_fields(bay_id, status="IN_FLIGHT", ticker=f"Thinking & generating ({model} · {fuel_preset} {eff_predict} tok)...")
+                    response_text, thinking_text, meta = call_ollama_pilot(
+                        user_prompt,
+                        model=model,
+                        system=system_prompt,
+                        ollama_url=ollama_url,
+                        num_ctx=chat_num_ctx,
+                        num_predict=eff_predict,
+                        timeout=flight_timeout,
+                        progress_cb=lambda info: set_flight_progress(bay_id, **info),
+                    )
+                if not response_text:
+                    raise RuntimeError(
+                        f"{model} returned empty response (done_reason={meta.get('done_reason')}, thinking={meta.get('thinking_chars', 0)}c)"
+                    )
+                last_exc = None
+                break
+            except Exception as run_exc:
+                last_exc = run_exc
+                if isinstance(run_exc, CloudflareQuotaError):
+                    cf_exhausted_now = True
+                cascade = [
+                    m
+                    for m in build_fallback_cascade(
+                        model,
+                        installed_models=installed_models_now,
+                        cf_exhausted=cf_exhausted_now,
+                        privacy_locked=privacy_locked_now,
+                    )
+                    if m not in tried_models
+                ]
+                if not cascade or attempt_idx >= 2:
+                    raise
+                next_model = cascade[0]
+                fail_reason = str(run_exc)[:220]
+                append_flight_log(
+                    bay_id,
+                    "FALLBACK_SWITCH",
+                    f"⚡ Mid-flight failover: {model} → {next_model} (100% context preserved) · cause: {fail_reason}",
+                    level="WARN",
+                )
+                update_bay_fields(
+                    bay_id,
+                    status="IN_FLIGHT",
+                    ticker=f"⚡ Failover: {model.replace('cf/@cf/', 'cf/')} → {next_model} (context preserved)...",
+                )
+                set_flight_progress(
+                    bay_id,
+                    phase="loading",
+                    pct=0,
+                    label=f"⚡ Failover → {next_model} (context preserved)…",
+                    preview="",
+                )
+                failover_note = f"⚡ Model failover: {orig_model} → {next_model} ({'CF quota/429' if cf_exhausted_now else 'provider error'}; 100% context preserved)"
+                model = next_model
+                agent_id = f"{_model_slug(model)}/{bay_id}"
+                update_bay_fields(bay_id, agent_id=agent_id)
+                system_prompt = system_prompt.replace(f"model={tried_models[-1]}", f"model={model}")
+        if last_exc is not None:
+            raise last_exc
+        if failover_note:
+            meta["failover"] = failover_note
 
         # If an Ambient Room turn was stopped by ✋ Time Out!, discard cleanly!
         if is_ambient_turn and chat_origin_chan in _AMBIENT_ABORTED_CHANNELS:
@@ -3548,7 +3782,8 @@ def _execute_bay_flight(
         append_flight_log(
             bay_id,
             "MODEL_OUTPUT",
-            f"{model} finished in {meta.get('elapsed_sec')}s ({meta.get('eval_count')} tok, fuel={fuel_preset}/{num_predict}, thinking={meta.get('thinking_chars')}c)",
+            f"{model} finished in {meta.get('elapsed_sec')}s ({meta.get('eval_count')} tok, fuel={fuel_preset}/{num_predict}, thinking={meta.get('thinking_chars')}c)"
+            + (f" · {meta['failover']}" if meta.get("failover") else ""),
             detail=(f"THOUGHT:\n{thinking_text[:1500]}\n\nOUTPUT:\n{response_text[:8000]}" if thinking_text else response_text[:8000]),
         )
         if meta.get("done_reason") == "length":
@@ -5467,7 +5702,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.3",
+        "version": "0.8.4",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5684,7 +5919,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.3", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -5721,9 +5956,11 @@ class MemportHandler(BaseHTTPRequestHandler):
                 "neurons": get_daily_neuron_usage(),
                 "settings": get_cf_settings(),
                 "models": get_active_cf_models(),
+                "local_models": list_ollama_models(),
                 "pinned_models": get_pinned_cf_models(),
                 "image_models": CF_IMAGE_MODELS,
                 "image_model": CF_IMAGE_MODEL,
+                "simulate_429_armed": _SIMULATE_CF_429,
                 "env_file_present": (HERE / ".env").exists() or (HERE / ".env.local").exists(),
             })
             return
@@ -6800,6 +7037,26 @@ class MemportHandler(BaseHTTPRequestHandler):
             })
             return
 
+        # POST /api/cloudflare/simulate-429 — Arm or disarm a one-shot simulated 429 quota error to live-test Fallback Cascade
+        if path == "/api/cloudflare/simulate-429":
+            global _SIMULATE_CF_429
+            if "armed" in body:
+                _SIMULATE_CF_429 = bool(body.get("armed"))
+            else:
+                _SIMULATE_CF_429 = not _SIMULATE_CF_429
+            self._send_json({
+                "ok": True,
+                "simulate_429_armed": _SIMULATE_CF_429,
+                "neurons": get_daily_neuron_usage(),
+            })
+            return
+
+        # POST /api/cloudflare/reset-gauge — Reset today's local neuron counter (handy after testing 429 failover)
+        if path == "/api/cloudflare/reset-gauge":
+            n_reset = reset_daily_neuron_usage()
+            self._send_json({"ok": True, "neurons": n_reset})
+            return
+
         # POST /api/cloudflare/imagine — Generate a Flux illustration directly into drafts/
         if path == "/api/cloudflare/imagine":
             load_local_env(override=False)
@@ -7361,7 +7618,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.3 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.4 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

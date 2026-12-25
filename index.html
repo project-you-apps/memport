@@ -4313,6 +4313,9 @@
       const n = st.neurons || {};
       const cfg = st.settings || {};
       const models = st.models || [];
+      const localModels = (st.local_models || []).filter(m => m && !m.startsWith('cf/'));
+      const curFallback = cfg.cf_fallback_model || 'auto';
+      const sim429Armed = !!(st.simulate_429_armed || n.simulate_429_armed);
       const pct = Number(n.pct || 0);
       const softCap = Number(cfg.cf_soft_cap_pct || 90);
       const barColor = pct >= softCap ? 'var(--red)' : (pct >= 70 ? 'var(--amber)' : 'var(--green)');
@@ -4332,7 +4335,7 @@
 
         <div class="card-item" style="padding:10px 12px;margin-bottom:10px">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
-            <b>⚡ Daily Free Neuron Fuel Gauge &amp; 6-Signal Auto-Dispatch</b>
+            <b>⚡ Daily Free Neuron Fuel Gauge &amp; Provider Fallback Cascade</b>
             <span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:${barColor}"><b>${n.used || 0} / ${n.limit || 10000}n</b> (${pct}% · ${n.calls || 0} calls · resets 00:00 UTC)</span>
           </div>
           <div style="height:8px;border-radius:999px;background:#0b1220;border:1px solid var(--border);overflow:hidden;margin-bottom:9px">
@@ -4343,24 +4346,30 @@
               <input id="cfAutoDispChk" type="checkbox" ${cfg.auto_dispatch_enabled ? 'checked' : ''} />
               <b>Enable 6-Signal Auto-Dispatch</b> (parallel GPU-busy offload + Neuron Guard)
             </label>
+            <button id="cfSim429Btn" class="btn-xs" style="margin-left:auto;${sim429Armed ? 'border-color:var(--amber);color:var(--amber);background:rgba(251,191,36,.15);font-weight:700' : ''}" title="Arm a one-shot simulated HTTP 429 on the next Cloudflare call so you can watch live mid-flight failover with 100% preserved context!">
+              ${sim429Armed ? '🧪 429 Test ARMED (next CF call)' : '🧪 Test 429 Failover'}
+            </button>
+            <button id="cfResetGaugeBtn" class="btn-xs" title="Reset today's local neuron counter to 0 (handy after running a 429 failover test)">↺ Reset Gauge</button>
           </div>
           <div class="form-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:7px">
-            <span style="font-size:11px;color:var(--muted)">Default Offload Model:</span>
+            <span style="font-size:11px;color:var(--muted)">Default Offload:</span>
             <select id="cfOffloadSel" class="grow" style="font-family:var(--mono);font-size:11px">
               ${models.map(m => `<option value="${esc(m)}" ${cfg.cf_offload_model === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
             </select>
             <span style="font-size:11px;color:var(--muted)">Failover Cap:</span>
             <input id="cfCapInp" type="number" min="20" max="99" value="${softCap}" style="width:58px;font-family:var(--mono);font-size:11px;padding:3px 6px" />
             <span style="font-size:11px;color:var(--muted)">%</span>
+          </div>
+          <div class="form-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:7px">
+            <span style="font-size:11px;color:var(--muted)">Fallback Pilot (On 429 / Outage):</span>
+            <select id="cfFallbackSel" class="grow" style="font-family:var(--mono);font-size:11px">
+              <option value="auto" ${curFallback === 'auto' ? 'selected' : ''}>auto (Match Aircraft Class → best local Ollama)</option>
+              ${localModels.map(m => `<option value="${esc(m)}" ${curFallback === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+            </select>
             <button id="cfSaveCfgBtn" class="btn-xs btn-primary">Save</button>
           </div>
           <div style="font-size:10.5px;color:var(--muted);line-height:1.45">
-            <b>6 Signals:</b> (1) <b>Privacy Gate</b> locks <code>🔒 Local Only</code>, <code>repo_scan</code> &amp; Sealed Carts to local GPU ·
-            (2) <b>Direct Override</b> honors pinned models ·
-            (3) <b>Neuron Guard</b> fails over to Ollama above cap ·
-            (4) <b>GPU-Busy Offload</b> runs brief/standard flights in parallel on CF ·
-            (5) <b>Fuel Weight</b> keeps heavy synthesis local ·
-            (6) <b>Upgrade-on-Retry</b> bumps C1→C2→C3.
+            <b>⚡ Mid-Flight Failover Cascade (v0.8.4):</b> If a Cloudflare pilot hits HTTP 429 / daily neuron depletion (or empty reasoning output), Memport pins the gauge at 100% and <b>switches mid-flight to your fallback model with 100% of Membot recall, Why Notes &amp; mission context preserved</b>! Model-weighted neuron metering (8B vs 24B vs 70B vs Flux) keeps this gauge realistic.
           </div>
         </div>
 
@@ -4397,7 +4406,7 @@
           </div>
           <div class="form-row" style="gap:6px">
             <input id="cfImgPrompt" type="text" class="grow" placeholder="Describe an editorial illustration (e.g., Retro-futuristic air traffic control tower for AI spacecraft, clean editorial art)…" />
-            <button id="cfImgBtn" class="btn-xs btn-takeoff" ${n.configured ? '' : 'disabled'}>🎨 Generate (~100n)</button>
+            <button id="cfImgBtn" class="btn-xs btn-takeoff" ${n.configured ? '' : 'disabled'}>🎨 Generate (~250n)</button>
           </div>
           <div id="cfImgOut" style="margin-top:8px"></div>
         </div>
@@ -4533,9 +4542,24 @@
             auto_dispatch_enabled: $('cfAutoDispChk').checked,
             cf_soft_cap_pct: Number($('cfCapInp').value || 90),
             cf_offload_model: $('cfOffloadSel').value,
+            cf_fallback_model: $('cfFallbackSel')?.value || 'auto',
           }),
         });
-        if (r.ok) { toast('Saved Cloudflare Auto-Dispatch settings!'); await refreshState(); await openCloudflareModal(); }
+        if (r.ok) { toast('Saved Cloudflare Auto-Dispatch & Fallback settings!'); await refreshState(); await openCloudflareModal(); }
+      };
+      const simBtn = $('cfSim429Btn');
+      if (simBtn) simBtn.onclick = async () => {
+        const r = await api('/api/cloudflare/simulate-429', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) });
+        if (r.ok) {
+          toast(r.simulate_429_armed ? '🧪 Armed! Next Cloudflare flight will simulate HTTP 429 & fail over with context preserved.' : 'Disarmed 429 simulation.');
+          await refreshState();
+          await openCloudflareModal();
+        }
+      };
+      const resetGaugeBtn = $('cfResetGaugeBtn');
+      if (resetGaugeBtn) resetGaugeBtn.onclick = async () => {
+        const r = await api('/api/cloudflare/reset-gauge', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({}) });
+        if (r.ok) { toast('↺ Reset today\'s Cloudflare neuron gauge to 0.'); await refreshState(); await openCloudflareModal(); }
       };
       const imgBtn = $('cfImgBtn');
       if (imgBtn) imgBtn.onclick = async () => {
@@ -4551,7 +4575,7 @@
           body: JSON.stringify({ prompt: p, slug: 'studio', model: chosenImgModel }),
         });
         imgBtn.disabled = false;
-        imgBtn.textContent = '🎨 Generate (~100n)';
+        imgBtn.textContent = '🎨 Generate (~250n)';
         if (r.ok) {
           $('cfImgOut').innerHTML = `
             <div style="font-size:11px;color:var(--green);margin-bottom:6px">✓ Saved <code>${esc(r.filename)}</code> (${(r.bytes/1024).toFixed(1)} KB in ${r.elapsed_sec}s · ~${r.neurons_est}n)</div>

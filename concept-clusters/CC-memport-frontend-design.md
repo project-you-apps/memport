@@ -119,3 +119,20 @@ As Memport grows richer (Team Hangars, 8 Safety-First Blueprints, Cloudflare Hyb
    - Full mission control: Adobe-style Floating Bay Palettes, Saved Workspace Layouts, Cue Interjections, Step Trails, Per-Bay Tool Allowlists, 6-Signal Auto-Dispatch, Native MCP Server (`POST /mcp`).
    - Natural commercial / small-office tier boundary: **MIT Open-Source Core** (local-first Desk + Flight Deck) vs. **Commercial / Local-First Office Pro** (Vector+ Studio security clearances, tamper-evident Sealed Cart compliance logs for vets/dentists/solo CPAs/gov contractors, multi-user seats, managed MCP connectors, and local voice mode).
    - *Key insight:* Building the full ATC engine first is the right order — hiding complexity cleanly on top of a rock-solid memory & safety-gate engine is 10× easier than bolting real orchestration onto a simplified toy UI later.
+
+---
+
+## CC-13 · Competitive UI Study ("Agent Studio") & Memport's Signature Identity *(Added Dec 24, 2026)*
+From reviewing live mobile keyframes of an emerging multi-agent chat UI (`AGENT STUDIO · REVIEW` — running cross-harness `Hermes-WindowsPC` and `OpenClaw` agents in a shared group chat):
+
+### 4 High-Craft Patterns Worth Adopting into Memport's Chat Room & Desk View
+1. **Collapsed 1-Line Inline Tool & Thinking Pills:** Render every tool call and reasoning trace as a quiet, single-line expandable pill directly above the agent's message (e.g., `🔍 Search files ✓ 1.1 s ▸`, `>_ Terminal ✓ exit 0 · 0.7 s ▸`, `🌐 Browser exec ✓ exit 0 · 12 s ▸`, `▸ Thought for 8.7 s`). Keeps Layer-1 chat as readable as Slack while preserving 1-click Layer-2/3 provenance for `weather`, `repo_scan`, `rss_wire`, `membox_search`, `cf_image_gen`, and Ollama thinking traces.
+2. **Cross-Harness Runtime Badges:** Display a compact runtime/provider badge + host/model tag next to each speaker's name (e.g., local Ollama vs. Cloudflare vs. Gemini BYOA vs. external MCP agent) so multi-model, multi-machine collaboration is instantly legible at a glance.
+3. **Voice & Stop Controls Native in the Composer:** Place **`🎙 Mic`**, **`🎧 Live Voice`**, and an unmistakable **`■ Stop`** button directly inside the chat input bar, paired with subtle **Copy** + **`🔊` Read-Aloud (TTS)** icons on every message (directly supporting Memport's local-first Whisper/Kokoro voice mode and phone-in status checks).
+4. **Ad-Hoc Group Chats + Right-Edge Timeline Minimap:** Offer lightweight **`+ Create Group Chat` ("Put any agents together")** alongside structured Team channels, a slim right-edge scroll tick minimap for long threads, and a calm 5-item mobile bottom nav (`Desk / Agents / Chat / Hangar / More`) for pocket check-ins.
+
+### Standing Out in a Crowded Wave: Memport's Visual Moat
+- **Don't out-cute the pixel-office Slack clones:** Dozens of retro-avatar virtual-office chat wrappers are launching every week — copying that aesthetic blends into the crowd.
+- **Own "Tactile Mission Control" (`Linear × Teenage Engineering × ATC`):** Crisp, restrained, high-craft instrumentation that feels calm at rest and unmistakably serious for real work.
+- **Make Persistent Memory & Safety *Physically Visible*:** Almost every rival UI is just chat bubbles + hidden shell execution with zero guardrails. Memport's unforgettable signature is letting users *see* portable **Membot Cartridges** snap into bays, watch tamper-evident **`🔒 SEALED`** locks engage, roll teams out of the **Hangar** onto the **Tarmac**, and see **`🚦 Hold at Gate`** safety interlocks pause an agent until the human clears it for takeoff.
+- **Two-part rule:** *Visual calm & craft* makes people stop scrolling; *visible memory + visible human authority* makes them remember which tool Memport is.
