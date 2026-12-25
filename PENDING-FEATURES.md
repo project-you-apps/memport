@@ -63,6 +63,7 @@
   - **Hot / Warm / Cold Tiers:** Active working carts (`<500` passages) stay mounted Hot in RAM; older cycles roll up via Membot `subcart_create` / `federate_consolidate` into unmounted Warm **`🔒 SEALED`** quarterly archive subcarts (`0` RAM when unmounted); operational exhaust (`flight_log` details, older journals, raw media → WebP/AVIF) rotates/compresses to Cold storage (NAS / Cloudflare R2).
   - **Membot Core Tie-In:** Align with existing 8-month Membot storage/quantization design (`float16`/`int8` embeddings & `project-you` data-lake consolidation!).
 - [ ] **Membot Core Upstream Wish-List (separate repo):**
+  - [ ] **Mem\*Suite Fail-Closed Secret & Credential Guard (`secret_guard.py`)** — Full RFC handed off to Claude Code in [`docs/RFC-membot-secret-guard.md`](docs/RFC-membot-secret-guard.md): zero-dependency pre-imprint & pre-seal / pre-federation secret scanner (inspired by `huggingface/funes`) + companion Memport Signal-1 Cloud Privacy Gate airlock!
   - [ ] `membox_get_passage(cart_id, idx)` MCP tool for full untruncated passage reads even when file ACLs restrict direct `.cart.npz` reads.
   - [ ] Per-cart rate-limit scoping (logged in `BUG-rate-limit-scope.md`).
 
