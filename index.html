@@ -1172,6 +1172,7 @@
             <input id="chatHandle" type="text" value="Managing Editor" style="width:120px;font-size:11px;padding:3px 6px" title="Your display handle in the Team Chat Room (supports multi-user handles)" />
             <button id="chatAmbientBtn" class="btn-xs" title="Toggle Ambient Room Listener: agents watch for new teammate messages sequentially and choose to speak or reply silently with [PASS]">🟢 Ambient: OFF</button>
             <button id="chatTimeoutBtn" class="btn-xs btn-danger" style="display:none" title="Big Red Time Out! Immediately pauses Ambient Room and stands down any in-flight ambient reply">✋ Time Out!</button>
+            <button id="chatNewTopicBtn" class="btn-xs" title="Insert a clean New Topic cutoff divider so agents only read messages after this point (clears stale yesterday thread gravity!)">🧹 New Topic</button>
             <button id="chatChipsBtn" class="btn-xs" title="Optional Speaking Chips Budget: cap each agent to 3 unprompted ambient statements per 15 min window ([PASS] saves chips!)">🎟 Chips: OFF</button>
             <button id="chatFastModelBtn" class="btn-xs" title="Quick-switch active team pilots between qwen2.5:14b (5-10s in-VRAM chat) and gemma4:31b (deep writing)">⚡ Fast Chat</button>
             <button id="chatWrapUpBtn" class="btn-xs btn-elaborate" title="Send Producer Wrap-Up signal to the active channel's team">🌀 Wrap Up</button>
@@ -2247,6 +2248,8 @@
       if (ambStrip) {
         if (amb?.enabled) {
           ambStrip.style.display = 'flex';
+          ambStrip.style.background = 'rgba(16,185,129,.08)';
+          ambStrip.style.color = '#a7f3d0';
           const agentsLine = (amb.agents || []).map(a =>
             `${esc(a.bay_id)}: ${amb.chips_enabled ? `${a.chips_left}/${a.chips_max}🎟` : 'open'}${a.pass_count ? ` (${a.pass_count} pass)` : ''}`
           ).join(' · ');
@@ -2254,9 +2257,19 @@
           const modeLabel = cdSec > 0
             ? `<b style="color:var(--amber)">⏳ Cooldown (${cdSec}s until auto-reset)</b>`
             : (amb.ambient_mode === 'auto_delay_1m' ? `<b>⏳ Auto-Delay-1m (${amb.poll_sec || 12}s)</b>` : `<b>Ambient Listening (${amb.poll_sec || 12}s)</b>`);
-          ambStrip.innerHTML = `<span class="pulse-dot"></span>${modeLabel} · ${agentsLine || 'no active team bays'} <span style="margin-left:auto;color:var(--amber)">fuse: ${amb.consec_agent_turns || 0}/${amb.max_consec_agent_turns || 12} turns</span>`;
+          const capN = amb.max_agent_replies_since_human || 2;
+          ambStrip.innerHTML = `<span class="pulse-dot"></span>${modeLabel} · ${agentsLine || 'no active team bays'} <span style="margin-left:auto;color:var(--amber)">cap: ${capN}/agent · fuse: ${amb.consec_agent_turns || 0}/${amb.max_consec_agent_turns || 12}</span>`;
         } else {
-          ambStrip.style.display = 'none';
+          const chanTeam = teams.find(t => t.team_id === chan);
+          if (chanTeam && chanTeam.updated_at) {
+            const lastDay = friendlyDayLabel(localDayKey(chanTeam.updated_at));
+            ambStrip.style.display = 'flex';
+            ambStrip.style.background = 'rgba(56,189,248,.06)';
+            ambStrip.style.color = '#bae6fd';
+            ambStrip.innerHTML = `<span>📰 <b>${esc(chanTeam.label)}</b> last pipeline run: <b>${esc(lastDay)} ${esc(localTimeShort(chanTeam.updated_at))}</b> (${esc(chanTeam.status || 'IDLE')})</span><span style="margin-left:auto;opacity:.85">Chat is Meeting Room mode — type <code>/launch</code> or click <b>▶ Launch Team</b> to pull today's live wire!</span>`;
+          } else {
+            ambStrip.style.display = 'none';
+          }
         }
       }
       const fastBtn = $('chatFastModelBtn');
@@ -2315,6 +2328,11 @@
                 prevSender = '';
               }
               const txt = String(m.text || '');
+              if (txt.startsWith('══ NEW TOPIC')) {
+                out += `<div style="display:flex;align-items:center;gap:10px;margin:14px 0 8px;padding:6px 12px;border-top:2px solid rgba(251,191,36,.55);border-bottom:1px solid rgba(251,191,36,.25);background:rgba(251,191,36,.08);color:#fde68a;font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.04em"><span>🧹</span><span style="flex:1">${esc(txt)}</span><span style="font-size:10px;opacity:.75">${esc(localTimeShort(m.created_at))}</span></div>`;
+                prevSender = '';
+                continue;
+              }
               if (txt.startsWith('┄┄') || txt.startsWith('🏁 **Autopilot')) {
                 out += `<div style="display:flex;align-items:center;gap:8px;margin:10px 0;padding:5px 10px;border-top:1px dashed rgba(56,189,248,.45);border-bottom:1px dashed rgba(56,189,248,.45);background:rgba(56,189,248,.06);font-size:11.5px;color:#e0f2fe"><span style="flex:1">${renderChatMarkdown(txt)}</span><span style="font-family:var(--mono);font-size:10px;color:var(--muted)">${esc(localTimeShort(m.created_at))}</span></div>`;
                 prevSender = '';
@@ -4836,6 +4854,21 @@
       toast(r.ok ? r.message : 'Time Out failed');
       await refreshState();
       await loadChatRoom(true);
+    };
+    $('chatNewTopicBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      const topic = prompt(`Start a fresh meeting topic in #${chan}? (Optional title — agents will ignore older stale threads above this line):`, '');
+      if (topic === null) return;
+      const r = await api('/api/chat/new-topic', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan, topic: topic.trim() }),
+      });
+      if (r.ok) {
+        toast(`🧹 Started fresh topic context in #${chan}!`);
+        await refreshState();
+        await loadChatRoom(true);
+      }
     };
     $('chatChipsBtn').onclick = async () => {
       const chan = state.activeChatChannel || 'ai-newsroom';

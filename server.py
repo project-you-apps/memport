@@ -3236,13 +3236,19 @@ def _execute_bay_flight(
                     team_shared_cart = (tmeta["shared_cart_id"] or "").strip()
 
         # Inject recent Chat Room messages when replying inside a channel so pilots actually hear teammates!
+        # Respect the latest '══ NEW TOPIC' cutoff divider so stale yesterday threads never bleed into fresh meetings!
         if is_chat_reply and chat_origin_chan:
             with _DB_LOCK, get_db() as conn:
+                r_cut = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND text LIKE '══ NEW TOPIC%'",
+                    (chat_origin_chan,),
+                ).fetchone()
+                cutoff_id = int(r_cut[0]) if r_cut else 0
                 recent_chat = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 10",
-                        (chat_origin_chan,),
+                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? AND id > ? ORDER BY id DESC LIMIT 10",
+                        (chat_origin_chan, cutoff_id),
                     ).fetchall()
                 ]
             recent_chat.reverse()
@@ -4509,6 +4515,7 @@ def get_ambient_config(channel: str) -> dict[str, Any]:
         "window_min": 15,
         "poll_sec": 12,
         "max_consec_agent_turns": 12,
+        "max_agent_replies_since_human": 2,
         "consec_agent_turns": 0,
         "cooldown_until_ts": 0.0,
     }
@@ -4556,6 +4563,8 @@ def save_ambient_config(channel: str, updates: dict[str, Any]) -> dict[str, Any]
         cfg["poll_sec"] = max(6, min(120, int(updates["poll_sec"])))
     if "max_consec_agent_turns" in updates and updates["max_consec_agent_turns"] is not None:
         cfg["max_consec_agent_turns"] = max(2, min(40, int(updates["max_consec_agent_turns"])))
+    if "max_agent_replies_since_human" in updates and updates["max_agent_replies_since_human"] is not None:
+        cfg["max_agent_replies_since_human"] = max(1, min(8, int(updates["max_agent_replies_since_human"])))
     if "consec_agent_turns" in updates and updates["consec_agent_turns"] is not None:
         cfg["consec_agent_turns"] = max(0, int(updates["consec_agent_turns"]))
     if "cooldown_until_ts" in updates and updates["cooldown_until_ts"] is not None:
@@ -4746,7 +4755,7 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                         (chan,),
                     ).fetchone()
                     last_human = conn.execute(
-                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND sender_kind = 'human'",
+                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND (sender_kind = 'human' OR text LIKE '══ NEW TOPIC%')",
                         (chan,),
                     ).fetchone()
                     last_human_id = int(last_human[0]) if last_human else 0
@@ -4771,18 +4780,46 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                 if any_busy:
                     continue
 
-                # Pick the next eligible idle teammate who hasn't seen latest_id yet (never reply to self!)
+                # Anti-Ping-Pong Cap (v0.8.5): each agent may speak at most max_per_agent times (default 2) since the last human message / New Topic!
+                max_per_agent = max(1, int(st.get("max_agent_replies_since_human") or 2))
                 chips_on = bool(st.get("chips_enabled"))
+                capped_agents = [a for a in agents if spoken_counts.get(a["label"], 0) >= max_per_agent]
                 eligible = [
                     a for a in agents
                     if a["last_seen_msg_id"] < latest_id
                     and a["label"] != latest_sender
+                    and spoken_counts.get(a["label"], 0) < max_per_agent
                     and ((not chips_on) or a["chips_left"] > 0)
                 ]
                 if not eligible:
+                    # If 2+ teammates hit their volley cap and unread messages exist, silently settle the floor (0 tokens/neurons!)
+                    any_unread = any(a["last_seen_msg_id"] < latest_id for a in agents)
+                    if any_unread and len(capped_agents) >= 2:
+                        now_iso = utc_now()
+                        with _DB_LOCK, get_db() as conn:
+                            for a in agents:
+                                conn.execute(
+                                    """
+                                    INSERT INTO ambient_state (channel, bay_id, last_seen_msg_id, chip_timestamps_json, pass_count, updated_at)
+                                    VALUES (?, ?, ?, '[]', 0, ?)
+                                    ON CONFLICT(channel, bay_id)
+                                    DO UPDATE SET last_seen_msg_id = MAX(last_seen_msg_id, excluded.last_seen_msg_id),
+                                                  updated_at = excluded.updated_at
+                                    """,
+                                    (chan, a["bay_id"], latest_id, now_iso),
+                                )
+                            conn.commit()
+                        if str(last_msg["sender_kind"] or "") == "agent":
+                            names_s = ", ".join(a["bay_id"] for a in capped_agents)
+                            post_chat_message(
+                                chan,
+                                "Flight Control",
+                                f"🛑 **Anti-Ping-Pong Settled** (`{names_s}` each reached `{max_per_agent}` volleys without human input). Room is quiet (`0` tokens/neurons) until you reply or click **🧹 New Topic**!",
+                                sender_kind="system",
+                            )
                     continue
                 # Pick whoever is furthest behind in the room conversation
-                eligible.sort(key=lambda a: (a["last_seen_msg_id"], a["chips_used"]))
+                eligible.sort(key=lambda a: (a["last_seen_msg_id"], spoken_counts.get(a["label"], 0), a["chips_used"]))
                 pick = eligible[0]
                 my_turns = spoken_counts.get(pick["label"], 0)
                 my_role = role_by_bay.get(pick["bay_id"], "generalist")
@@ -4796,16 +4833,28 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                     if chips_on
                     else ""
                 )
-                amb_mission = (
-                    f"[CHAT #{chan} AMBIENT ROOM LISTEN] New message(s) landed in #{chan}. "
-                    f"TURN SELF-AWARENESS: You have already spoken {my_turns} time(s) since the Managing Editor's last message. "
-                    f"{chip_note}{beat_lens}\n"
-                    f"DELTA-ONLY 'WHY' RULE (Non-draconian, high-signal etiquette):\n"
-                    f"1. If you agree with teammates, you MUST state a BRAND-NEW concrete reason, risk, or angle nobody has raised yet ('Why I agree: ...').\n"
-                    f"2. NEVER agree twice in the same sequence just to second consensus — if you already backed this idea and no one posed a new challenge/question for your beat, reply ONLY `[PASS]`.\n"
-                    f"3. Do NOT repeat the article title, do NOT emit `[ELABORATE]`/`[ENCOURAGE]` tags, and do NOT pile on kitchen-sink subtopics.\n"
-                    f"4. If the point is naturally settled, reply with ONLY `[PASS]` (exact token, no other words) as a respectful nod."
-                )
+                # 3rd-Party Circle-Breaker Role (v0.8.5): if 2+ teammates already hit their volley cap, let the 3rd colleague call out circling!
+                if len(capped_agents) >= 2:
+                    volley_names = ", ".join(a["label"] for a in capped_agents)
+                    amb_mission = (
+                        f"[CHAT #{chan} AMBIENT CIRCLE-BREAKER] Your teammates ({volley_names}) just traded {max_per_agent} volleys each without Managing Editor input and have been auto-capped to prevent ping-ponging. "
+                        f"You have ONE moderator/tie-breaker turn as a sharp colleague in a real newsroom meeting. {beat_lens}\n"
+                        f"RULES:\n"
+                        f"1. If they are going in circles or repeating themselves, call it out warmly in 2–3 crisp sentences (e.g., 'Hey team, we're circling — let's focus on X or ask the Managing Editor to rule on Y').\n"
+                        f"2. If a concrete next action is needed (like running `/launch` to fetch fresh wire stories instead of rehashing old chat), say so directly.\n"
+                        f"3. Do NOT repeat their arguments or say 'Why I agree'. If the discussion is already cleanly settled, reply ONLY `[PASS]`."
+                    )
+                else:
+                    amb_mission = (
+                        f"[CHAT #{chan} AMBIENT ROOM LISTEN] New message(s) landed in #{chan}. "
+                        f"TURN SELF-AWARENESS: You have spoken {my_turns}/{max_per_agent} time(s) since the Managing Editor's last message (hard anti-ping-pong cap = {max_per_agent}). "
+                        f"{chip_note}{beat_lens}\n"
+                        f"DELTA-ONLY 'WHY' RULE (Non-draconian, high-signal etiquette):\n"
+                        f"1. If you agree with teammates, you MUST state a BRAND-NEW concrete reason, risk, or angle nobody has raised yet ('Why I agree: ...').\n"
+                        f"2. NEVER agree twice in the same sequence just to second consensus — if you already backed this idea and no one posed a new challenge/question for your beat, reply ONLY `[PASS]`.\n"
+                        f"3. Do NOT repeat the article title, do NOT emit `[ELABORATE]`/`[ENCOURAGE]` tags, and do NOT pile on kitchen-sink subtopics.\n"
+                        f"4. If the point is naturally settled, reply with ONLY `[PASS]` (exact token, no other words) as a respectful nod."
+                    )
                 launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url)
         except Exception:
             pass
@@ -5702,7 +5751,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.4",
+        "version": "0.8.5",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5919,7 +5968,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.4", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.5", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -6244,6 +6293,32 @@ class MemportHandler(BaseHTTPRequestHandler):
                 sender_kind="system",
             )
             self._send_json({"ok": True, "channel": chan, "enabled": False, "ambient_mode": "off", "message": f"✋ Time Out! Ambient Room paused in #{chan}."})
+            return
+
+        # POST /api/chat/new-topic — Drop a clean topic-cutoff divider into #channel so stale threads never bleed into fresh meetings!
+        if path == "/api/chat/new-topic":
+            chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
+            topic = str(body.get("topic", "")).strip()[:120]
+            label = f"══ NEW TOPIC: {topic} ══" if topic else "══ NEW TOPIC (Fresh Meeting Context) ══"
+            mid = post_chat_message(chan, "Flight Control", label, sender_kind="system")
+            _AMBIENT_ABORTED_CHANNELS.discard(chan)
+            save_ambient_config(chan, {"consec_agent_turns": 0, "cooldown_until_ts": 0.0})
+            st = get_ambient_channel_status(chan)
+            now_iso = utc_now()
+            with _DB_LOCK, get_db() as conn:
+                for a in st.get("agents") or []:
+                    conn.execute(
+                        """
+                        INSERT INTO ambient_state (channel, bay_id, last_seen_msg_id, chip_timestamps_json, pass_count, updated_at)
+                        VALUES (?, ?, ?, '[]', 0, ?)
+                        ON CONFLICT(channel, bay_id)
+                        DO UPDATE SET last_seen_msg_id = MAX(last_seen_msg_id, excluded.last_seen_msg_id),
+                                      updated_at = excluded.updated_at
+                        """,
+                        (chan, a["bay_id"], mid, now_iso),
+                    )
+                conn.commit()
+            self._send_json({"ok": True, "id": mid, "channel": chan, "label": label})
             return
 
         # POST /api/chat — Discord-style Team Chat Room message (+ @mention live pilot/team dispatch!)
@@ -7618,7 +7693,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.4 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.5 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
