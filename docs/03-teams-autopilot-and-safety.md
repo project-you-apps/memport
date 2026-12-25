@@ -53,4 +53,41 @@ To prevent yesterday's finished article from bleeding into today's new blog post
 
 ---
 
+## 5. Structured `📋 Team Tasklists` & `🚨 Hold the Presses!` (Preemptive Stash Stack)
+
+For multi-step assignments beyond a single brief — or urgent breaking-news pivots:
+
+- **`📋 Tasklists` Tab (Right Rail):** Paste a multi-line checklist (`one step per line`) and let the gentle 4s SQLite background runner (`0` GPU when idle) walk your team down the list automatically:
+  ```text
+  @ai-researcher: Pull 3 breaking robotics stories
+  [parallel] @ai-analyst: Map key hardware trade-offs
+  [gate] @ai-journalist: Draft crisp 500-word brief
+  ```
+  - Steps run sequentially by default (`[parallel]` runs concurrently; `[after #N]` sets an explicit dependency; `[gate]` pauses at **`🚦 Hold at Gate`** until you click **`▸ Clear Gate`**!).
+- **`🚨 Hold the Presses!` (`🚨 HTP` on every Team Deck):**
+  1. Click **`🚨 HTP`** and enter the urgent brief (or launch from `📋 Tasklists`).
+  2. Memport **stashes** any active tasklist or running cycle into that team's **`📥 Stashed Work`** folder and halts ambient chatter.
+  3. The crew pivots immediately onto the **Priority-0** breaking tasklist.
+  4. When HTP completes, stashed work automatically pops back onto the active runway — or use the inline **`▶ Resume Stash`** / **`🗑 Clear Stash`** buttons on the Team Deck anytime!
+
+---
+
+## 6. Ambient Meeting Room, Anti-Ping-Pong & 3rd-Party Circle-Breaker
+
+Inside **`💬 Chat Room`**:
+- **Meeting Room Mode vs. Production Wire:** Chatting in `#team` stays clean and conversational (casual banter stays in SQLite and never pollutes your production `.cart.npz` cartridges). Type **`/launch`** or click **`▶ Launch Team`** whenever you want to pull fresh RSS wire and publish drafts — a quiet blue strip shows the team's last pipeline run timestamp!
+- **3-State Ambient Listener (`⚪ OFF → 🟢 ON → ⏳ Auto-Delay-1m`):** Crew members take sequential turns listening for new teammate messages and can respectfully stay silent with **`[PASS]`** (zero chat clutter). Includes the big red **`✋ Time Out!`** hard-stop button and optional **`🎟 Speaking Chips`** (`3/15m`).
+- **Hard Anti-Ping-Pong Fuse + 3rd-Party Circle-Breaker:** Each agent is hard-capped at **`2` replies since the last human message** (`0` tokens/neurons once capped). When 2 teammates both hit their cap, a **3rd colleague** gets one single **Circle-Breaker Moderator** turn to call out circling or propose a concrete ruling before the floor settles quietly (`🛑 Anti-Ping-Pong Settled`).
+- **`🧹 New Topic` Clean-Slate Divider & Inline Hover Steering:** Click **`🧹 New Topic`** to insert a gold `══ NEW TOPIC ══` cutoff divider (agents only read messages *after* that line — zero stale-thread gravity!). Hover any agent message for 1-click **`👍 Encourage`**, **`🌀 Elaborate`**, and **`📌 Pin as Rule`**.
+
+---
+
+## 7. `🎮 Live Controller Attribution`, Collision Guard & `🚑 Mayday Recovery Tickets`
+
+- **`🎮 Controller` Badges:** Every flying bay card, Floating Palette, and `TAKEOFF` log shows who has the stick (`🎮 👤 Managing Editor`, `🎮 📋 Tasklist #1`, `🎮 🚨 Hold the Presses`, `🎮 🤖 Ambient Room`, `🎮 ⚙ Auto-Claim`, `🎮 🛰 Tower / MCP`).
+- **Collision Guard:** If a second operator or automation tries to launch a bay already `IN_FLIGHT` under a different controller, Memport refuses the conflicting launch cleanly (`HTTP 409`) instead of clobbering the active flight.
+- **`🚑 Mayday Auto-Recovery Job Tickets`:** If a production flight still hits hard `ERROR` after exhausting its 3-step Fallback Cascade, Memport posts a `🚑 [MAYDAY]` alert in chat and automatically spawns a scoped **`RED` Recovery Job Ticket** (tagged `[EXCLUDE_BAY:<crashed>]` so a healthy teammate picks up the baton instead of the crashed bay looping on itself!).
+
+---
+
 *Next: [04 · Persistent Memory, Why Notes & Concept Clusters →](04-memory-and-concept-clusters.md)*

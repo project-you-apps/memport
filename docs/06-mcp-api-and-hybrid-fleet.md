@@ -55,9 +55,10 @@ Local Ollama runs one GPU flight at a time under `_OLLAMA_LOCK` to protect your 
    *(You can create a least-privilege token in 30 seconds in Cloudflare Dashboard → **AI → Workers AI → Use REST API → Create a Workers AI API Token**.)*
 2. Click the **`☁ CF:`** pill in the top ATC bar to open the **Cloudflare Workers AI & 6-Signal Auto-Dispatch Control Center**:
    - Click **`🔄 Reload .env`** (zero server restart needed!) and **`⚡ Test Connection`** for a live radio check.
-   - Monitor the **Daily Free Neuron Fuel Gauge** (`10,000n/day`, resets `00:00 UTC`) and tune your **Failover Soft-Cap %** (default `90%`).
-   - Test any of the **6 curated Workers AI models**: `llama-3.1-8b-instruct-fast`, `llama-3.2-3b-instruct`, `gemma-3-12b-it`, `mistral-small-3.1-24b-instruct`, `qwen2.5-coder-32b-instruct`, and `llama-3.3-70b-instruct-fp8-fast`.
-   - Use the built-in **🎨 Flux.1 Schnell Image Studio** (`@cf/black-forest-labs/flux-1-schnell`) — or check **`cf_image_gen`** in any writer bay's Floating Palette (`❐`) to auto-generate and embed a header illustration at the top of every saved Markdown draft!
+   - Monitor the **Daily Free Neuron Fuel Gauge** (`10,000n/day`, resets `00:00 UTC`) with **model-weighted neuron metering** (`8B` vs `14B` vs `24–32B` vs `70–120B` vs `Flux-1/Flux-2`), tune your **Failover Cap %** (default `90%`), and pick your **Fallback Pilot** (`auto` class-matched local Ollama or a pinned local model).
+   - Browse & filter the **Live Cloudflare Workers AI Catalog** (`33+` models pulled straight from your account — `gemma-4`, `deepseek`, `gpt-oss-120b`, `llama-3.3-70b`, `mistral-small-24b`, `flux-2-*`) and click **`📌 Pin`** to add any model to every bay dropdown!
+   - **⚡ Mid-Flight Provider Fallback Cascade (100% Preserved Context):** If a Cloudflare pilot hits HTTP `429`/`402`, daily neuron exhaustion, a provider outage, or an empty reasoning cutoff (like `gemma-4-26b-a4b-it`), Memport pins the daily gauge at `100%` and **switches mid-flight to your fallback model with 100% of assembled Membot recalls, Why Notes, tools, and mission context preserved** (honestly updating `agent_id` attribution on the resulting cart imprint!). Click **`🧪 Test 429 Failover`** inside `☁ CF:` to live-test a simulated 429 anytime, and **`↺ Reset Gauge`** afterward.
+   - Use the built-in **🎨 Flux Image Studio** (`flux-1-schnell`, `flux-2-klein-4b/9b`, `flux-2-dev`, `phoenix-1.0`) — or check **`cf_image_gen`** in any writer bay's Floating Palette (`❐`) to auto-generate and embed a header illustration at the top of every saved Markdown draft (gracefully skipping on `429` without crashing the draft!).
 3. **Deterministic 6-Signal Auto-Dispatch** (runs automatically before takeoff and logs `[DISPATCH]` in every bay's Step Trail):
    1. **Privacy Gate:** Bays marked **`🔒 Local Only`**, holding `repo_scan`, mounted on a **Sealed Cart**, or handling `USER ONLY` / `PII` missions are **hard-locked to your local GPU** (never offloaded to the cloud).
    2. **Direct Override:** Uncheck **`⚡ Auto-Dispatch`** on a bay (or globally) to pin its exact model.
@@ -78,6 +79,10 @@ Because Memport is a clean local HTTP/1.1 API, you can also trigger workflows fr
 - `GET /api/blueprints` & `GET /api/team/<id>/export` — list built-in Blueprints or export any team as JSON
 - `POST /api/team/<id>/launch` — launch a team (`{"brief": "...", "principal": "..."}`)
 - `POST /api/team/<id>/ack` — acknowledge completion & release Team task-lock
+- `GET /api/tasklists` & `POST /api/tasklists` — list or launch multi-step Team Tasklists (`steps_text` or `items`)
+- `POST /api/team/<id>/hold-the-presses` / `/resume-stash` / `/discard-stash` — trigger Priority-0 breaking HTP & manage the Stash Stack
+- `POST /api/chat/new-topic` — insert a clean `══ NEW TOPIC ══` cutoff divider into any channel
+- `POST /api/cloudflare/simulate-429` & `/reset-gauge` — one-shot 429 failover test & gauge reset
 
 ---
 

@@ -2,9 +2,9 @@
 
 *← [06 · Native MCP & Hybrid Fleet](06-mcp-api-and-hybrid-fleet.md) · [Wiki Home](../README.md)*
 
-Welcome aboard! This step-by-step walkthrough takes you from a fresh `git clone` to flying local Ollama pilots, interjecting like a Managing Editor, swapping whole teams in the **Team Hangar**, auditing a codebase with **`repo_scan`**, and dispatching parallel zero-VRAM **Cloudflare Workers AI** scouts & **Flux** illustrations.
+Welcome aboard! This 10-mission walkthrough takes you from a fresh `git clone` to flying local Ollama pilots, interjecting like a Managing Editor, swapping whole teams in the **Team Hangar**, auditing a codebase with **`repo_scan`**, dispatching parallel zero-VRAM **Cloudflare Workers AI** scouts & **Flux** illustrations, running **Ambient editorial meetings**, and testing **`📋 Team Tasklists`**, **`🚨 Hold the Presses!`** preemptive interrupts, and **mid-flight `429` failover with 100% preserved context**.
 
-You can complete **Preflight + Missions 1–4** 100% locally with **zero API keys**, and add **Missions 5–6** with a free Cloudflare Workers AI token (`10,000` free neurons/day).
+You can complete **Preflight + Missions 1–4 & 7–10** 100% locally with **zero API keys**, and unlock **Missions 5–6 & live `429` failover** with a free Cloudflare Workers AI token (`10,000` free neurons/day).
 
 ---
 
@@ -135,7 +135,7 @@ Want `70B` / `120B` / `Gemma-4-26B` scouts flying in **true parallel** alongside
    - Search your account's live Workers AI catalog (`gemma-4`, `deepseek`, `qwen`, `gpt-oss`, `llama-3.3`, `flux`).
    - Click **`Test`** on any model to latency-check it, or **`📌 Pin`** to add it permanently to every bay's model dropdown!
 5. **Try the 🎨 Flux Image Studio:**
-   - Pick `flux-1-schnell` or `flux-2-klein-9b`, type *"Minimalist editorial magazine cover of a retro-futuristic AI air traffic control tower at twilight, no text"*, and click **`🎨 Generate (~100n)`**!
+   - Pick `flux-1-schnell` or `flux-2-klein-9b`, type *"Minimalist editorial magazine cover of a retro-futuristic AI air traffic control tower at twilight, no text"*, and click **`🎨 Generate (~250n)`**!
    - **Bonus:** Open `ai-journalist`'s Floating Palette (`❐`) and check **`cf_image_gen`** — future Markdown drafts saved by `ai-journalist` will automatically generate and embed a custom header illustration right at the top of the post!
 6. **How 6-Signal Auto-Dispatch Works Automatically:**
    - With **`Enable 6-Signal Auto-Dispatch`** checked, whenever your local GPU is busy (`GPU: INFERENCE ACTIVE`), eligible `brief` / `standard` / chat flights on non-private bays automatically offload to Cloudflare in **true parallel** — while **`🔒 Local Only`** bays, `repo_scan`, and **Sealed Carts** stay strictly on local GPU, and any usage above your **Failover Cap (`90%`)** cleanly fails back to Ollama!
@@ -162,6 +162,7 @@ Want `70B` / `120B` / `Gemma-4-26B` scouts flying in **true parallel** alongside
    - Each hit displays its semantic score, **`agent_id`** attribution, tags, and hydrated **Why Note (`reasoning`)** explaining *why* that agent wrote the passage.
    - Any cartridge sealed with Membot's tamper-evident seal displays a **`🔒 SEALED`** integrity badge (append-only notes).
 3. Click **`+ Shared Cart`** on any Team Deck header to give a team an optional **Shared Team Blackboard** (`team-<id>.cart.npz`) alongside its private per-role carts.
+4. **Tune Per-Bay Memory Aperture:** Open any bay's Floating Palette (`❐`) and choose **`🎯 Laser (k=3)`** (lean VRAM/RAM for 8B scouts), **`⚖ Balanced (k=6)`**, or **`🔭 Deep (k=12)`** (wide semantic recall for Analysts & PI Synthesizers) right beside its Fuel dropdown!
 
 ---
 
@@ -181,6 +182,37 @@ Want `70B` / `120B` / `Gemma-4-26B` scouts flying in **true parallel** alongside
    Your frontier coding agent now has 10 typed ATC tools (`memport_state`, `memport_launch_team`, `memport_takeoff`, `memport_send_cue`, `memport_chat_post`, `memport_post_ticket`, `memport_claim_ticket`, `memport_wrap_up`, `memport_hold_all`, `memport_read_draft`) — letting free local/Cloudflare scouts do the legwork while your frontier LLM supervises or finishes flagship drafts!
 2. **Switch to Calm Studio Mode:**
    - Click **`🖥 Desk View`** in the top bar anytime you want a calmer, Tufte-meets-Apple workspace focused on reading drafts, chatting with your crew, and working in **`📥 My Desk`** — click **`✈ Flight Deck`** whenever you want full ATC telemetry back!
+
+---
+
+## Mission 9 · Run a Live Ambient Editorial Meeting (2 Min)
+
+1. Open **`💬 Chat Room`** and select **`#ai-newsroom`**.
+2. Click **`🧹 New Topic`** (e.g., `"Morning Pitch Session"`) — this drops a gold **`══ NEW TOPIC ══`** cutoff divider so the crew ignores stale yesterday threads!
+3. Toggle **`🟢 Ambient: ON`** (click again for **`⏳ Auto-Delay-1m`**) and drop a real question in chat (e.g., *"Which robotics or local-AI angle should lead our next issue?"*).
+   - Watch teammates respond sequentially — and notice the **Anti-Ping-Pong cap (`2` replies/agent)** plus the **3rd-Party Circle-Breaker** preventing runaway loops!
+   - Hover over any agent's comment to try 1-click **`👍 Encourage`**, **`🌀 Elaborate`**, or **`📌 Pin as Rule`** — or hit the big red **`✋ Time Out!`** button anytime to take the floor immediately!
+   - *(Remember: Chat Room is your Meeting Room; casual banter stays in SQLite and never pollutes production `.cart.npz` cartridges. Type **`/launch`** whenever you want Researcher to pull fresh RSS wire and publish!)*
+
+---
+
+## Mission 10 · `📋 Team Tasklists`, `🚨 Hold the Presses!`, & Live `429` Failover (3 Min)
+
+1. **Try a Multi-Step Assignment Checklist:**
+   - In the right-hand rail, click the **`📋 Tasklists`** tab.
+   - Pick **`✈ AI Newsroom`** and paste:
+     ```text
+     @ai-researcher: Find 2 fresh local-AI or robotics stories with exact URLs
+     [gate] @ai-analyst: Pick the sharpest angle and call out the main trade-off
+     ```
+   - Click **`+ Launch Tasklist`** — watch Step 1 launch automatically (`🎮 📋 Tasklist #1` badge on the bay card!) and Step 2 pause cleanly at **`🚦 Held at Gate`** until you click **`▸ Clear Gate`**!
+2. **Fire `🚨 Hold the Presses!` (Preemptive Stash Stack):**
+   - While a tasklist or team cycle is running, click **`🚨 HTP`** on the Team Deck and enter a breaking brief.
+   - Watch Memport stash the interrupted work into the amber **`📥 Stashed Work`** banner, run the Priority-0 breaking mission immediately, and automatically pop the stashed tasklist back when HTP lands (or click **`🗑 Clear Stash`** if you no longer need it!).
+3. **Watch Mid-Flight `429` Model Switching (Zero Lost Context!):**
+   - Click **`☁ CF:`** in the top bar → click **`🧪 Test 429 Failover`** (turns amber `ARMED`).
+   - Launch any bay assigned to a `cf/...` model (like `cloud-scout`)!
+   - Watch its ticker & Flight Log hit the simulated HTTP `429`, pin the neuron gauge to `100%`, log **`⚡ Mid-flight failover → local Ollama (100% context preserved)`**, and finish the task seamlessly! Click **`↺ Reset Gauge`** inside `☁ CF:` afterward to reset the counter.
 
 ---
 
