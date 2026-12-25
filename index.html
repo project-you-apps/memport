@@ -2322,6 +2322,7 @@
               }
               const speakerGap = (prevSender && prevSender !== m.sender) ? 'margin-top:8px;' : '';
               prevSender = m.sender;
+              const isAgentMsg = (m.sender_kind || '') === 'agent';
               out += `
                 <div class="chat-msg kind-${esc(m.sender_kind || 'human')}" style="${speakerGap}">
                   <div class="chat-avatar">${avatarFor(m)}</div>
@@ -2330,6 +2331,8 @@
                       <b style="color:#f8fafc">${esc(m.sender)}</b>
                       ${m.model ? `<span class="model-badge">${esc(m.model)}</span>` : ''}
                       ${m.ref ? `<span class="tag" style="color:var(--cyan)">${esc(m.ref)}</span>` : ''}
+                      ${isAgentMsg ? `<button class="btn-xs chat-pin-btn" data-encourage-chat="${m.id}" style="border-color:rgba(52,211,153,.45);color:#6ee7b7" title="Encourage this speaker to go deeper on this exact point">👍 Encourage</button>` : ''}
+                      ${isAgentMsg ? `<button class="btn-xs chat-pin-btn" data-elaborate-chat="${m.id}" style="border-color:rgba(56,189,248,.45);color:#7dd3fc" title="Ask this speaker to broaden sideways and explore adjacent angles">🌀 Elaborate</button>` : ''}
                       <button class="btn-xs chat-pin-btn" data-pin-chat="${m.id}" title="Pin this comment as a permanent scoped Team Resource rule">📌 Pin as Rule</button>
                       <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:10.5px">${esc(localTimeShort(m.created_at))}</span>
                     </div>
@@ -2349,6 +2352,39 @@
       if (wasNearBottom || force) el.scrollTop = el.scrollHeight;
 
       const msgMap = Object.fromEntries(msgs.map(m => [String(m.id), m]));
+      const sendInlineCue = async (msgId, kind) => {
+        const m = msgMap[msgId];
+        if (!m) return;
+        const bays = state.data?.bays || [];
+        const matchedBay = bays.find(b => b.bay_id === m.sender || b.label === m.sender);
+        const isTeamChan = (state.data?.teams || []).some(t => t.team_id === chan);
+        const targetMention = matchedBay ? `@${matchedBay.bay_id}` : (isTeamChan ? `@${chan}` : '');
+        const cleanSnip = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
+        const snippetSuffix = cleanSnip ? `: "${cleanSnip}${String(m.text || '').trim().length > 140 ? '…' : ''}"` : '.';
+        const cueText = kind === 'encourage'
+          ? `${targetMention ? targetMention + ' ' : ''}[ENCOURAGE] Go deeper on this specific point${snippetSuffix}`
+          : `${targetMention ? targetMention + ' ' : ''}[ELABORATE] Broaden sideways — explore adjacent angles, trade-offs, or implications of this point${snippetSuffix}`;
+        const sender = ($('chatHandle').value || 'Managing Editor').trim();
+        const res = await api('/api/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: chan, sender, sender_kind: 'human', text: cueText }),
+        });
+        if (res.ok) {
+          const who = matchedBay ? matchedBay.bay_id : (targetMention || chan);
+          toast(kind === 'encourage' ? `👍 Encouraged ${who} in #${chan}!` : `🌀 Asked ${who} to elaborate in #${chan}!`);
+          await loadChatRoom(true);
+          await refreshState();
+        } else {
+          toast(res.error || 'Could not send cue');
+        }
+      };
+      el.querySelectorAll('[data-encourage-chat]').forEach(btn => {
+        btn.onclick = () => sendInlineCue(btn.dataset.encourageChat, 'encourage');
+      });
+      el.querySelectorAll('[data-elaborate-chat]').forEach(btn => {
+        btn.onclick = () => sendInlineCue(btn.dataset.elaborateChat, 'elaborate');
+      });
       el.querySelectorAll('[data-pin-chat]').forEach(btn => {
         btn.onclick = async () => {
           const m = msgMap[btn.dataset.pinChat];
