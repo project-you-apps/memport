@@ -3219,11 +3219,14 @@ def _execute_bay_flight(
         context_blocks: list[str] = []
         hot_topics: list[str] = [role, model, f"fuel:{fuel_preset}"]
 
-        # Detect Discord-style Chat Room @mention replies & Ambient Room listening turns
+        # Detect Discord-style Chat Room @mention replies & Ambient Room listening / Circle-Breaker turns
         m_chat_origin = re.match(r"^\[CHAT #([^\s\]]+)", mission.strip())
         is_chat_reply = bool(m_chat_origin)
-        is_ambient_turn = is_chat_reply and ("AMBIENT ROOM LISTEN]" in mission)
+        is_ambient_turn = is_chat_reply and ("AMBIENT ROOM LISTEN]" in mission or "AMBIENT CIRCLE-BREAKER]" in mission)
         chat_origin_chan = m_chat_origin.group(1).strip() if m_chat_origin else ""
+        chat_wants_archive = bool(
+            re.search(r"\b(recall|remember|previous|earlier|yesterday|cart|blackboard|archive|draft|article|opinion|pitch|revise|paste|show)\b", mission or "", flags=re.I)
+        )
 
         # Load Team metadata (Shared Team Blackboard Cart + Masthead) if bay belongs to a team
         team_shared_cart = ""
@@ -3261,7 +3264,8 @@ def _execute_bay_flight(
                 hot_topics.append(f"chat:#{chat_origin_chan}")
 
         # Optional Shared Team Blackboard Cart read at preflight
-        if team_shared_cart and "membox_read" in bay_tools:
+        # In Meeting Room chat mode, only pull old Blackboard entries when explicitly asked (prevents stale topics from hijacking a fresh New Topic!)
+        if team_shared_cart and "membox_read" in bay_tools and ((not is_chat_reply) or (chat_wants_archive and not is_ambient_turn)):
             sb_text = _gather_recent_passages_text(team_shared_cart, limit=2)[:2000]
             if sb_text:
                 context_blocks.append(f"=== SHARED TEAM BLACKBOARD ({team_shared_cart}) ===\n{sb_text}")
@@ -3269,7 +3273,8 @@ def _execute_bay_flight(
                 hot_topics.append(team_shared_cart)
 
         # Targeted Semantic Episodic Recall via Membot membox_search (prevents prompt bloat as carts grow!)
-        if "membox_read" in bay_tools and cue_lines:
+        # Skipped on casual/ambient Meeting Room banter so yesterday's threads don't drag a fresh topic backwards.
+        if "membox_read" in bay_tools and cue_lines and ((not is_chat_reply) or (chat_wants_archive and not is_ambient_turn)):
             q_seed = re.sub(r"\[[^\]]+\]", "", " ".join(cue_lines[:2])).strip()[:160]
             if len(q_seed) >= 12 and resolve_cart_file(cart_id):
                 try:
@@ -3827,10 +3832,12 @@ def _execute_bay_flight(
             )
             append_flight_log(bay_id, "DM_USER", f"Sent direct pop-up DM to Managing Editor: {dm_txt[:120]}")
 
-        # Imprint deliverable to Membot cart (if cart exists on disk; otherwise save to flight log & note cleanly)
+        # Imprint deliverable to Membot cart (production flights only — keep casual Chat/Ambient banter in SQLite chat_messages so production carts stay high-SNR!)
         result_ref = ""
         cpath = resolve_cart_file(cart_id)
-        if cpath and cpath.exists():
+        if is_chat_reply:
+            append_flight_log(bay_id, "CHAT_HYGIENE", f"Skipped production cart imprint for casual #{chat_origin_chan} chat turn (kept in SQLite chat history).")
+        elif cpath and cpath.exists():
             try:
                 imp_out = BRIDGE.imprint(
                     cart_id=cart_id,
@@ -5751,7 +5758,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.8.5",
+        "version": "0.8.6",
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -5968,7 +5975,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.5", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.8.6", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/chat/ambient":
@@ -7693,7 +7700,7 @@ def main() -> int:
     threading.Thread(target=_ambient_room_loop, args=(args.ollama_url,), daemon=True, name="ambient-room").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.8.5 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.8.6 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
