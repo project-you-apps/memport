@@ -136,3 +136,24 @@ From reviewing live mobile keyframes of an emerging multi-agent chat UI (`AGENT 
 - **Own "Tactile Mission Control" (`Linear × Teenage Engineering × ATC`):** Crisp, restrained, high-craft instrumentation that feels calm at rest and unmistakably serious for real work.
 - **Make Persistent Memory & Safety *Physically Visible*:** Almost every rival UI is just chat bubbles + hidden shell execution with zero guardrails. Memport's unforgettable signature is letting users *see* portable **Membot Cartridges** snap into bays, watch tamper-evident **`🔒 SEALED`** locks engage, roll teams out of the **Hangar** onto the **Tarmac**, and see **`🚦 Hold at Gate`** safety interlocks pause an agent until the human clears it for takeoff.
 - **Two-part rule:** *Visual calm & craft* makes people stop scrolling; *visible memory + visible human authority* makes them remember which tool Memport is.
+
+---
+
+## CC-14 · Tactile Bay Pad & Physical Hardware Deck Bridge (`MX Console / Stream Deck`) *(Added Dec 25, 2026)*
+Inspired by a custom **Logitech MX Creative Keypad** (`3×3` LCD key grid + `<` / `>` paging buttons) wired as a physical Agent Command Deck:
+
+### 1. On-Screen `🎛 Tactile Bay Pad` (Layer-1 Desk View / Pocket Remote)
+A compact, ultra-calm `3×3` or `4×3` hardware-inspired tile surface (usable as a Desk View toggle, floating mini-deck, or mobile pocket remote):
+- **Peripheral-Vision Clarity at Rest:** Every bay is one tactile LCD-style tile: distinct geometric pilot glyph + short name + quiet recency pill (`2m`, `11h`, `2d`) — zero borders or button clutter when idle.
+- **Strict State-Only Color Discipline:**
+  - Quiet slate + recency = `READY / LANDED`
+  - Glowing electric blue bar with animated `• • •` = `IN_FLIGHT`
+  - Pulsing amber bar = **`🚦 HOLD AT GATE`** (awaiting human clearance)
+  - Crimson bar = **`🚑 MAYDAY / ERROR`**
+- **Bottom-Row Telemetry & Emergency Tiles:** Compact live quota/fuel tiles mirroring real cockpit gauges: **`☁ CF Neurons %` + `reset 00:00 UTC`**, **`GPU Status`**, **`🚨 HOLD THE PRESSES`**, and **`⏸ HOLD ALL`** (with `<` / `>` paging across Teams & Team Hangar!).
+
+### 2. Optional Physical Hardware Bridge (Elgato Stream Deck / Logitech MX Creative Console)
+Because Memport already exposes a clean local REST API (`GET /api/state`, `POST /api/bay/<id>/takeoff`, `POST /api/team/<id>/hold-the-presses`, `POST /api/hold-all`), a lightweight companion plugin can mirror every Bay Tile & Telemetry Gauge onto real physical LCD buttons on the operator's desk:
+- Press a real physical glowing red key for **`🚨 Hold the Presses!`** or **`⏸ HOLD ALL`**!
+- Watch `AI Newsroom` or `Polymath Colloquium` bays pulse blue on physical keys while you work in another window, and glance at live Cloudflare neuron / Claude / Gemini quotas without switching tabs.
+- Unmistakable visual signature for demos and power-user ergonomics — true **Tactile Mission Control** in both software and hardware.
