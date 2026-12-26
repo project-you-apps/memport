@@ -43,6 +43,24 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+
+try:
+    import secret_guard as _SECRET_GUARD
+except Exception:
+    _SECRET_GUARD = None
+
+
+def _guard_redact(text: str) -> tuple[str, str]:
+    if not text or _SECRET_GUARD is None:
+        return text, ""
+    res = _SECRET_GUARD.guard_text(text, mode="redact")
+    return res.clean_text, res.summary
+
+
+def _has_secret_credential(text: str) -> bool:
+    if not text or _SECRET_GUARD is None:
+        return False
+    return bool(_SECRET_GUARD.has_secrets(text))
 import urllib.request
 from datetime import datetime, timezone
 from email.utils import format_datetime
@@ -768,6 +786,11 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 conn.execute(f"ALTER TABLE hangar ADD COLUMN {col} {ddl}")
 
         now = utc_now()
+        # Forward-migrate chat_messages for v0.9.5 inline collapsible tool & thinking pills
+        cmcols = {row[1] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
+        if "meta_json" not in cmcols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+
         # Startup orphan recovery: any bay left IN_FLIGHT/HOLDING or tasklist item left in_flight across a restart is cleanly reset
         conn.execute(
             "UPDATE tasklist_items SET status = 'pending', notes = 'Recovered after server restart', updated_at = ? WHERE status = 'in_flight'",
@@ -1747,8 +1770,8 @@ def resolve_dispatch_model(
                 return m
         return installed_models[0] if installed_models else DEFAULT_MODEL
 
-    # Signal 1: Hard Privacy Gate (Local-Only / repo_scan / Sealed Cart / PII or USER ONLY prompt)
-    sensitive_mission = bool(re.search(r"\b(user[\s_-]?only|pii|hipaa|confidential|private[\s_-]?key|secret)\b", mission or "", re.I))
+    # Signal 1: Hard Privacy Gate (Local-Only / repo_scan / Sealed Cart / PII or USER ONLY prompt / Secret Guard!)
+    sensitive_mission = bool(re.search(r"\b(user[\s_-]?only|pii|hipaa|confidential|private[\s_-]?key|secret)\b", mission or "", re.I)) or _has_secret_credential(mission or "")
     privacy_locked = local_only or ("repo_scan" in bay_tools) or cart_sealed or sensitive_mission
     if privacy_locked:
         if assigned.startswith("cf/"):
@@ -1816,15 +1839,17 @@ def post_chat_message(
     sender_kind: str = "human",
     model: str = "",
     ref: str = "",
+    meta: dict[str, Any] | None = None,
 ) -> int:
     now = utc_now()
+    meta_str = json.dumps(meta or {}, ensure_ascii=False)[:12000]
     with _DB_LOCK, get_db() as conn:
         cur = conn.execute(
             """
-            INSERT INTO chat_messages (channel, sender, sender_kind, model, text, ref, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO chat_messages (channel, sender, sender_kind, model, text, ref, meta_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (channel.strip() or "ai-newsroom", sender.strip() or "managing-editor", sender_kind, model, text[:6000], ref, now),
+            (channel.strip() or "ai-newsroom", sender.strip() or "managing-editor", sender_kind, model, text[:6000], ref, meta_str, now),
         )
         mid = int(cur.lastrowid or 0)
         conn.commit()
@@ -2781,19 +2806,26 @@ class MembotBridge:
     ) -> str:
         if not self.ensure_mounted(cart_id):
             raise RuntimeError(f"Cartridge '{cart_id}' does not exist in cartridges/ yet.")
+        clean_text, red_t = _guard_redact(text)
+        clean_reason, red_r = _guard_redact(reasoning)
+        eff_tags = tags
+        if (red_t or red_r) and "secret_redacted" not in eff_tags:
+            eff_tags = f"{eff_tags},secret_redacted" if eff_tags else "secret_redacted"
         out = self.call_tool(
             "membox_imprint",
             {
                 "cart_id": cart_id,
-                "text": text,
+                "text": clean_text,
                 "agent_id": agent_id,
-                "tags": tags,
-                "reasoning": reasoning,
+                "tags": eff_tags,
+                "reasoning": clean_reason,
                 "origin": origin,
                 "timeout_ms": 10000,
             },
         )
         self._cache_pool_ts = 0.0
+        if red_t or red_r:
+            out = f"{out} [SECRET_GUARD: {red_t or red_r}]"
         return out
 
     def get_recent_via_status(self, cart_id: str) -> dict[str, Any]:
@@ -3715,13 +3747,29 @@ def _execute_bay_flight(
         eff_predict = min(num_predict, 2048 if wants_full_article else 1200) if is_chat_reply else num_predict
         flight_timeout = max(420, int(eff_predict * 0.25))
 
-        # Provider Fallback Cascade (v0.8.4): preserve 100% of assembled context if a provider hits 429/outage/empty!
+        # Provider Fallback Cascade (v0.8.4) + Secret Guard Cloud Airlock (v0.9.5)!
+        prompt_has_secret = _has_secret_credential(user_prompt) or _has_secret_credential(system_prompt)
         privacy_locked_now = (
             bool(bay.get("local_only"))
             or ("repo_scan" in bay_tools)
             or bool(cart_disk_meta.get("sealed"))
+            or prompt_has_secret
             or bool(re.search(r"\b(user[\s_-]?only|pii|hipaa|confidential|private[\s_-]?key|secret)\b", mission or "", re.I))
         )
+        if prompt_has_secret and model.startswith("cf/"):
+            loc_fb = build_fallback_cascade(model, installed_models=installed_models_now, cf_exhausted=True, privacy_locked=True)
+            if loc_fb:
+                old_m = model
+                model = loc_fb[0]
+                agent_id = f"{_model_slug(model)}/{bay_id}"
+                update_bay_fields(bay_id, agent_id=agent_id)
+                system_prompt = system_prompt.replace(f"model={old_m}", f"model={model}")
+                append_flight_log(
+                    bay_id,
+                    "SECRET_REDACTED",
+                    f"🛡️ Secret Guard detected live credential in prompt — hard-locked off Cloudflare ({old_m} → local {model})!",
+                    level="WARN",
+                )
         orig_model = model
         failover_note = ""
         tried_models: list[str] = []
@@ -3963,8 +4011,11 @@ def _execute_bay_flight(
                         )
                     except Exception as img_exc:
                         append_flight_log(bay_id, "CF_IMAGE_WARN", f"Header image skipped: {img_exc}", level="WARN")
+            safe_deliverable, red_d = _guard_redact(deliverable)
+            if red_d:
+                append_flight_log(bay_id, "SECRET_REDACTED", f"🛡️ Secret Guard scrubbed draft export ({red_d})", level="WARN")
             draft_path.write_text(
-                f"<!-- Generated by {agent_id} via Proto-Memport ({utc_now()}) -->\n\n{hero_md}{deliverable}\n",
+                f"<!-- Generated by {agent_id} via Proto-Memport ({utc_now()}) -->\n\n{hero_md}{safe_deliverable}\n",
                 encoding="utf-8",
             )
             result_ref = result_ref or f"memport-proto/drafts/{draft_path.name}"
@@ -4042,10 +4093,47 @@ def _execute_bay_flight(
         if handoff_target and handoff_msg:
             append_flight_log(bay_id, "HANDOFF", f"Posted handoff to {handoff_target}: {handoff_msg}")
 
+        # Build sleek CC-13 inline collapsible tool & thinking pills from this flight's step trail!
+        _PILL_MAP = {
+            "EPISODIC_RECALL": ("🧠", "Membot Recall"),
+            "WEB_FETCH": ("📰", "RSS / Wire Fetch"),
+            "PRIMARY_READ": ("🌐", "Membraine Read"),
+            "WEATHER_FETCH": ("🌤", "Live Weather"),
+            "REPO_SCAN": ("🔍", "Repo Scan"),
+            "PAPER_SEARCH": ("📚", "Paper Search"),
+            "CF_IMAGE_GEN": ("🎨", "Flux Image Gen"),
+            "FALLBACK_SWITCH": ("⚡", "Model Failover"),
+            "SECRET_REDACTED": ("🛡️", "Secret Guard"),
+            "MEMBOX_IMPRINT": ("💾", "Membot Imprint"),
+        }
+        chat_pills: list[dict[str, str]] = []
+        try:
+            for st_item in get_latest_flight_trail(bay_id):
+                ph = str(st_item.get("phase") or "")
+                if ph in _PILL_MAP:
+                    ico, lbl = _PILL_MAP[ph]
+                    chat_pills.append({
+                        "icon": ico,
+                        "label": lbl,
+                        "summary": str(st_item.get("message") or "")[:140],
+                        "detail": str(st_item.get("detail") or "")[:900],
+                    })
+        except Exception:
+            pass
+        chat_meta: dict[str, Any] = {
+            "elapsed_sec": meta.get("elapsed_sec"),
+            "tokens": meta.get("eval_count"),
+            "controller": eff_controller,
+            "failover": meta.get("failover", ""),
+            "thinking": thinking_text[:1800] if thinking_text else "",
+            "pills": chat_pills[:6],
+        }
+
         # Mirror reply / landing summary cleanly into the exact Discord-style Team Chat Room channel
         chat_chan = chat_origin_chan or (team_id or (bay.get("team_id") or "")).strip() or "job-board"
         chat_cap = 4500 if is_chat_reply else 900
-        chat_snip = deliverable[:chat_cap] + (f"\n\n*(truncated at {chat_cap} chars — open Cart or Drafts for full text)*" if len(deliverable) > chat_cap else "")
+        safe_chat_body, _ = _guard_redact(deliverable)
+        chat_snip = safe_chat_body[:chat_cap] + (f"\n\n*(truncated at {chat_cap} chars — open Cart or Drafts for full text)*" if len(safe_chat_body) > chat_cap else "")
         posted_mid = post_chat_message(
             chat_chan,
             bay["label"],
@@ -4053,6 +4141,7 @@ def _execute_bay_flight(
             sender_kind="agent",
             model=model,
             ref=result_ref,
+            meta=chat_meta,
         )
         if is_ambient_turn and chat_origin_chan:
             _record_ambient_turn(chat_origin_chan, bay_id, latest_msg_id=posted_mid, passed=False)
@@ -6306,7 +6395,8 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.9.0",
+        "version": "0.9.5",
+        "secret_guard_enabled": _SECRET_GUARD is not None,
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -6525,7 +6615,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.0", "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.5", "secret_guard": _SECRET_GUARD is not None, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/tasklists":
@@ -8346,7 +8436,7 @@ def main() -> int:
     threading.Thread(target=_tasklist_runner_loop, args=(args.ollama_url,), daemon=True, name="tasklist-runner").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.9.0 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.9.5 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

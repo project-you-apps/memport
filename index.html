@@ -1046,16 +1046,196 @@
       border-color: rgba(255,255,255,.08);
       background: rgba(13,20,34,.55);
     }
+
+    /* v0.9.5 CC-13: Collapsible Inline Tool & Thinking Pills inside Chat Room */
+    .chat-pills {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin: 5px 0 7px;
+    }
+    .chat-pill {
+      border: 1px solid rgba(148,163,184,.22);
+      border-radius: 9px;
+      background: rgba(15,23,42,.72);
+      font-size: 11px;
+      overflow: hidden;
+    }
+    .chat-pill summary {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 9px;
+      color: #cbd5e1;
+      user-select: none;
+    }
+    .chat-pill summary::-webkit-details-marker { display: none; }
+    .chat-pill summary:hover { background: rgba(56,189,248,.08); }
+    .chat-pill .pill-check {
+      margin-left: auto;
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--green);
+      white-space: nowrap;
+    }
+    .chat-pill .pill-detail {
+      border-top: 1px solid rgba(148,163,184,.14);
+      padding: 6px 9px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      white-space: pre-wrap;
+      max-height: 180px;
+      overflow-y: auto;
+      background: rgba(2,6,23,.55);
+    }
+    .chat-pill.pill-warn { border-color: rgba(251,191,36,.4); }
+    .chat-pill.pill-warn .pill-check { color: var(--amber); }
+
+    /* v0.9.5 CC-14: Tactile Bay Pad Hardware Deck (MX Console / Stream Deck inspired) */
+    .baypad-shell {
+      width: min(460px, 94vw);
+      background: linear-gradient(160deg, #1b2436 0%, #0f172a 100%);
+      border: 2px solid rgba(148,163,184,.28);
+      border-radius: 26px;
+      padding: 18px 18px 16px;
+      box-shadow: 0 28px 70px rgba(0,0,0,.72), inset 0 1px 0 rgba(255,255,255,.12);
+    }
+    .baypad-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 11px;
+      margin: 12px 0;
+    }
+    .bp-key {
+      position: relative;
+      aspect-ratio: 1 / 1;
+      border-radius: 16px;
+      background: linear-gradient(180deg, #111827 0%, #070b14 100%);
+      border: 2px solid rgba(148,163,184,.22);
+      box-shadow: 0 6px 14px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.1);
+      padding: 8px 7px 7px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      transition: transform .1s ease, border-color .15s ease, box-shadow .15s ease;
+      overflow: hidden;
+      text-align: center;
+    }
+    .bp-key:hover {
+      transform: translateY(-1px);
+      border-color: rgba(56,189,248,.65);
+    }
+    .bp-key:active { transform: translateY(1px) scale(.985); }
+    .bp-key.st-IN_FLIGHT {
+      border-color: #3b82f6;
+      box-shadow: 0 0 18px rgba(59,130,246,.42), inset 0 1px 0 rgba(147,197,253,.3);
+    }
+    .bp-key.st-HOLDING {
+      border-color: var(--amber);
+      box-shadow: 0 0 16px rgba(251,191,36,.35);
+    }
+    .bp-key.st-ERROR {
+      border-color: var(--red);
+      box-shadow: 0 0 16px rgba(248,113,113,.4);
+    }
+    .bp-name {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #f8fafc;
+      line-height: 1.15;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .bp-sub {
+      font-family: var(--mono);
+      font-size: 9px;
+      color: var(--muted);
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .bp-bar {
+      width: 100%;
+      border-radius: 7px;
+      padding: 3px 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      background: rgba(30,41,59,.85);
+      color: #94a3b8;
+    }
+    .bp-key.st-IN_FLIGHT .bp-bar {
+      background: linear-gradient(90deg, #2563eb, #38bdf8);
+      color: #fff;
+      letter-spacing: .15em;
+    }
+    .bp-key.st-HOLDING .bp-bar {
+      background: rgba(251,191,36,.24);
+      color: #fde68a;
+    }
+    .bp-key.st-ERROR .bp-bar {
+      background: rgba(248,113,113,.28);
+      color: #fecaca;
+    }
+    .bp-launch-mini {
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      opacity: 0;
+      transition: opacity .15s;
+      padding: 1px 5px;
+      font-size: 9.5px;
+      border-radius: 6px;
+      background: rgba(16,185,129,.22);
+      border: 1px solid rgba(52,211,153,.55);
+      color: #6ee7b7;
+    }
+    .bp-key:hover .bp-launch-mini { opacity: 1; }
+    .bp-telem-val {
+      font-size: 22px;
+      font-weight: 800;
+      font-family: var(--mono);
+      line-height: 1.05;
+      color: #f8fafc;
+    }
+    .bp-rocker {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin-top: 6px;
+    }
+    .bp-rocker-btn {
+      width: 68px;
+      height: 32px;
+      border-radius: 10px;
+      border: 1px solid rgba(148,163,184,.32);
+      background: rgba(30,41,59,.85);
+      color: #e2e8f0;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .bp-rocker-btn:hover { border-color: var(--cyan); color: #fff; }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>MEMPORT v0.8 <small>// AGENTIC OS OVERLAY · AMBIENT ROOM · CLOUDFLARE HYBRID · TEAM HANGARS · MCP</small></span>
+      <span>MEMPORT v0.9.5 <small>// AGENTIC OS OVERLAY · TASKLISTS · HOLD THE PRESSES · 429 FAILOVER · SECRET GUARD · MCP</small></span>
     </div>
     <div class="hdr-right">
       <button id="viewModeBtn" class="btn-xs" title="Toggle between Flight Deck (full ATC telemetry) and Desk View (calm Apple-meets-Tufte studio preview)">🖥 Desk View</button>
+      <button id="bayPadBtn" class="btn-xs" title="Open Tactile Bay Pad (CC-14): 3×3 hardware-keypad style agent deck with live status tiles, Cloudflare quota gauge &amp; Hold-the-Presses button!">🎛 Bay Pad</button>
       <button id="layoutsBtn" class="btn-xs" title="Save or restore named Floating Palette Workspace Layouts (Photoshop-style)">◫ Layouts</button>
       <button id="holdAllBtn" class="btn-xs btn-hold-all" title="Master ATC safety switch: halts queued team relays, scheduled sweeps, and auto-claim takeoffs until released">⏸ HOLD ALL</button>
       <button id="hangarBtn" class="btn-xs btn-primary" title="Open The Hangar (Pilot Roster Library) &amp; Team Builder">🏠 Hangar &amp; Teams</button>
@@ -1383,6 +1563,25 @@
 
   <!-- CONTAINER FOR DETACHED FLOATING BAY PALETTES -->
   <div id="floatingLayer"></div>
+
+  <!-- MODAL: v0.9.5 CC-14 TACTILE BAY PAD HARDWARE DECK -->
+  <div id="bayPadBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
+    <div class="baypad-shell">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+        <span class="brand-dot"></span>
+        <b style="font-size:12.5px;letter-spacing:.06em;color:#e2e8f0">MEMPORT · TACTILE BAY PAD</b>
+        <span id="bpStatusTag" class="tag" style="margin-left:auto;font-size:10px;color:var(--cyan)">LIVE</span>
+        <button id="bayPadCloseBtn" class="btn-xs">✕</button>
+      </div>
+      <div id="bayPadFilterRow" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:4px"></div>
+      <div id="bayPadGrid" class="baypad-grid"></div>
+      <div class="bp-rocker">
+        <button id="bpPrevBtn" class="bp-rocker-btn" title="Previous page">‹</button>
+        <span id="bpPageLbl" style="font-family:var(--mono);font-size:10.5px;color:var(--muted);min-width:68px;text-align:center">1 / 1</span>
+        <button id="bpNextBtn" class="bp-rocker-btn" title="Next page">›</button>
+      </div>
+    </div>
+  </div>
   <div id="dmPopup" class="dm-popup" role="alert">
     <div style="display:flex;align-items:center;gap:6px">
       <b id="dmPopupSender" style="font-size:12px;color:var(--cyan)">💬 Direct Message</b>
@@ -2361,6 +2560,29 @@
               const speakerGap = (prevSender && prevSender !== m.sender) ? 'margin-top:8px;' : '';
               prevSender = m.sender;
               const isAgentMsg = (m.sender_kind || '') === 'agent';
+              let pillsHtml = '';
+              if (isAgentMsg && m.meta_json) {
+                try {
+                  const mm = typeof m.meta_json === 'string' ? JSON.parse(m.meta_json || '{}') : (m.meta_json || {});
+                  const parts = [];
+                  if (mm.thinking) {
+                    parts.push(`
+                      <details class="chat-pill">
+                        <summary><span>💭</span><b>Thought</b><span style="color:var(--muted)">(${mm.thinking.length} chars)</span><span class="pill-check">▸</span></summary>
+                        <div class="pill-detail">${esc(mm.thinking)}</div>
+                      </details>`);
+                  }
+                  for (const pl of (mm.pills || [])) {
+                    const isWarn = /Failover|Secret Guard/i.test(pl.label || '');
+                    parts.push(`
+                      <details class="chat-pill ${isWarn ? 'pill-warn' : ''}">
+                        <summary><span>${esc(pl.icon || '⚙')}</span><b>${esc(pl.label || 'Step')}</b><span style="color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(pl.summary || '')}</span><span class="pill-check">✓ ▸</span></summary>
+                        ${pl.detail ? `<div class="pill-detail">${esc(pl.detail)}</div>` : `<div class="pill-detail">${esc(pl.summary || '')}</div>`}
+                      </details>`);
+                  }
+                  if (parts.length) pillsHtml = `<div class="chat-pills">${parts.join('')}</div>`;
+                } catch (_) {}
+              }
               out += `
                 <div class="chat-msg kind-${esc(m.sender_kind || 'human')}" style="${speakerGap}">
                   <div class="chat-avatar">${avatarFor(m)}</div>
@@ -2374,6 +2596,7 @@
                       <button class="btn-xs chat-pin-btn" data-pin-chat="${m.id}" title="Pin this comment as a permanent scoped Team Resource rule">📌 Pin as Rule</button>
                       <span style="margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:10.5px">${esc(localTimeShort(m.created_at))}</span>
                     </div>
+                    ${pillsHtml}
                     <div class="chat-text">${renderChatMarkdown(txt)}</div>
                   </div>
                 </div>`;
@@ -4298,6 +4521,7 @@
         renderComms();
         renderTickets();
         renderTasklists();
+        if ($('bayPadBackdrop')?.classList.contains('open')) renderBayPad();
         renderDraftList();
         renderHotStack();
         if (state.activeTab === 'chat') await loadChatRoom(false);
@@ -4529,6 +4753,144 @@
     };
     try { if (localStorage.getItem('memport_view_mode') === 'desk') applyViewMode(true); } catch (_) {}
     $('viewModeBtn').onclick = () => applyViewMode(!document.body.classList.contains('desk-view'));
+
+    // v0.9.5 CC-14: Tactile Bay Pad Hardware Deck (Logitech MX Console / Stream Deck inspired)
+    let bayPadPage = 0;
+    let bayPadTeamFilter = 'all';
+
+    function bayGlyphSvg(role, bayId) {
+      const palette = {
+        researcher: ['#38bdf8', '#0284c7', 'diamond'],
+        analyst: ['#a78bfa', '#6d28d9', 'pill'],
+        journalist: ['#34d399', '#059669', 'triangle'],
+        generalist: ['#fbbf24', '#d97706', 'pentagon'],
+      };
+      const [c1, c2, shape] = palette[(role || '').toLowerCase()] || (
+        (bayId || '').includes('phys') ? ['#f87171', '#b91c1c', 'triangle']
+        : (bayId || '').includes('math') ? ['#60a5fa', '#2563eb', 'diamond']
+        : (bayId || '').includes('music') ? ['#f472b6', '#be185d', 'circle']
+        : ['#fb923c', '#c2410c', 'pentagon']
+      );
+      const gid = `g_${(bayId || 'x').replace(/[^a-z0-9]/gi, '')}`;
+      let body = `<rect x="8" y="10" width="28" height="22" rx="11" fill="url(#${gid})"/>`;
+      if (shape === 'diamond') body = `<polygon points="22,4 38,21 22,38 6,21" fill="url(#${gid})"/>`;
+      else if (shape === 'triangle') body = `<path d="M22 5 L38 35 Q39 37 36 37 L8 37 Q5 37 6 35 Z" fill="url(#${gid})"/>`;
+      else if (shape === 'pentagon') body = `<polygon points="22,4 38,16 32,36 12,36 6,16" fill="url(#${gid})"/>`;
+      else if (shape === 'circle') body = `<circle cx="22" cy="21" r="15" fill="url(#${gid})"/>`;
+      return `<svg width="40" height="38" viewBox="0 0 44 42" style="filter:drop-shadow(0 0 8px ${c1}55)">
+        <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>
+        ${body}
+        <rect x="16" y="17" width="3.6" height="6.5" rx="1.8" fill="#ffffff"/>
+        <rect x="24.4" y="17" width="3.6" height="6.5" rx="1.8" fill="#ffffff"/>
+      </svg>`;
+    }
+
+    function shortAge(iso) {
+      if (!iso) return 'idle';
+      const ms = Date.now() - Date.parse(iso);
+      if (isNaN(ms) || ms < 60000) return 'now';
+      const m = Math.floor(ms / 60000);
+      if (m < 60) return `${m}m`;
+      const h = Math.floor(m / 60);
+      if (h < 24) return `${h}h`;
+      return `${Math.floor(h / 24)}d`;
+    }
+
+    function renderBayPad() {
+      const bays = (state.data?.bays || []).filter(b => b.is_local_pilot || b.team_id);
+      const teams = (state.data?.teams || []).filter(t => !t.parked);
+      const cf = state.data?.cf_neurons || {};
+      const holdOn = !!state.data?.global_hold;
+      const gpuBusy = !!state.data?.gpu_busy;
+      const flyingN = bays.filter(b => b.is_flying || b.status === 'IN_FLIGHT').length;
+      const activeTl = (state.data?.tasklists || []).filter(t => t.status === 'active').length;
+
+      $('bpStatusTag').textContent = `${flyingN} flying · ${gpuBusy ? 'GPU BUSY' : 'GPU IDLE'}${activeTl ? ` · ${activeTl} TL` : ''}`;
+      $('bayPadFilterRow').innerHTML =
+        `<button class="btn-xs ${bayPadTeamFilter === 'all' ? 'btn-primary' : ''}" data-bp-filt="all">All (${bays.length})</button>` +
+        teams.map(t => `<button class="btn-xs ${bayPadTeamFilter === t.team_id ? 'btn-primary' : ''}" data-bp-filt="${esc(t.team_id)}">✈ ${esc(t.label)}</button>`).join('');
+      $('bayPadFilterRow').querySelectorAll('[data-bp-filt]').forEach(btn => {
+        btn.onclick = () => { bayPadTeamFilter = btn.dataset.bpFilt; bayPadPage = 0; renderBayPad(); };
+      });
+
+      const filtered = bayPadTeamFilter === 'all' ? bays : bays.filter(b => b.team_id === bayPadTeamFilter);
+      // 6 bay keys per page + fixed 3-key telemetry & emergency bottom row = crisp 3×3 hardware deck!
+      const perPage = 6;
+      const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
+      if (bayPadPage >= totalPages) bayPadPage = totalPages - 1;
+      if (bayPadPage < 0) bayPadPage = 0;
+      const slice = filtered.slice(bayPadPage * perPage, bayPadPage * perPage + perPage);
+      $('bpPageLbl').textContent = `Page ${bayPadPage + 1} / ${totalPages}`;
+
+      const bayTiles = slice.map(b => {
+        const st = b.is_flying ? 'IN_FLIGHT' : (b.status || 'READY');
+        const barTxt = st === 'IN_FLIGHT' ? '• • •' : (st === 'HOLDING' ? '🚦 GATE' : (st === 'ERROR' ? '🚑 ERR' : shortAge(b.updated_at)));
+        const shortM = (b.model || '').replace(/^cf\/@cf\/[^/]+\//, '☁ ').slice(0, 14);
+        return `
+          <div class="bp-key st-${esc(st)}" data-bp-open="${esc(b.bay_id)}" title="${esc(b.label)} (${esc(b.model)}) · ${esc(b.ticker || 'Idle')}">
+            ${b.is_local_pilot && st !== 'IN_FLIGHT' ? `<button class="bp-launch-mini" data-bp-fly="${esc(b.bay_id)}" title="Quick Take Off">▸</button>` : ''}
+            ${bayGlyphSvg(b.role, b.bay_id)}
+            <div style="width:100%">
+              <div class="bp-name">${esc(b.label)}</div>
+              <div class="bp-sub">${esc(shortM)}</div>
+            </div>
+            <div class="bp-bar">${esc(barTxt)}</div>
+          </div>`;
+      });
+      while (bayTiles.length < 6) {
+        bayTiles.push(`<div class="bp-key" style="opacity:.25;cursor:default;border-style:dashed"><div class="bp-sub">Empty Key</div></div>`);
+      }
+
+      const cfPct = Number(cf.pct || 0);
+      const cfCol = cfPct >= (cf.soft_cap_pct || 90) ? 'var(--red)' : (cfPct >= 70 ? 'var(--amber)' : '#38bdf8');
+      const htpTeam = bayPadTeamFilter !== 'all' ? bayPadTeamFilter : (teams[0]?.team_id || 'ai-newsroom');
+
+      const bottomTiles = [
+        `<div class="bp-key" id="bpCfKey" title="Click to open Cloudflare Workers AI Control Center &amp; 429 Failover test">
+          <div class="bp-sub" style="color:#93c5fd">☁ Cloudflare</div>
+          <div class="bp-telem-val" style="color:${cfCol}">${Math.round(cfPct)}%</div>
+          <div style="width:100%;height:5px;border-radius:99px;background:#1e293b;overflow:hidden"><div style="width:${Math.min(100, cfPct)}%;height:100%;background:${cfCol}"></div></div>
+          <div class="bp-sub">reset 00:00 UTC</div>
+        </div>`,
+        `<div class="bp-key" id="bpHtpKey" style="border-color:rgba(248,113,113,.55);background:linear-gradient(180deg,#2a1218 0%,#14090d 100%)" title="Trigger 🚨 Hold the Presses! on ${esc(htpTeam)} (stashes active work &amp; pivots crew)">
+          <div style="font-size:26px;line-height:1">🚨</div>
+          <div class="bp-name" style="color:#fecaca">Hold Presses</div>
+          <div class="bp-bar" style="background:rgba(248,113,113,.24);color:#fecaca">${esc(htpTeam)}</div>
+        </div>`,
+        `<div class="bp-key ${holdOn ? 'st-ERROR' : ''}" id="bpHoldKey" style="${holdOn ? 'background:linear-gradient(180deg,#3b1117 0%,#1b090c 100%)' : ''}" title="Master ATC Emergency Brake (halts all relays, schedules &amp; auto-claim)">
+          <div style="font-size:24px;line-height:1">${holdOn ? '⛔' : '⏸'}</div>
+          <div class="bp-name">${holdOn ? 'HOLDING ALL' : 'HOLD ALL'}</div>
+          <div class="bp-bar">${holdOn ? 'TAP RESUME' : 'STANDBY'}</div>
+        </div>`,
+      ];
+
+      const grid = $('bayPadGrid');
+      grid.innerHTML = bayTiles.join('') + bottomTiles.join('');
+      grid.querySelectorAll('[data-bp-open]').forEach(k => {
+        k.onclick = (e) => {
+          if (e.target.closest('[data-bp-fly]')) return;
+          const bid = k.dataset.bpOpen;
+          $('bayPadBackdrop').classList.remove('open');
+          selectBay(bid);
+          openFloatingPalette(bid);
+        };
+      });
+      grid.querySelectorAll('[data-bp-fly]').forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          takeoffBay(btn.dataset.bpFly);
+        };
+      });
+      $('bpCfKey').onclick = () => { $('bayPadBackdrop').classList.remove('open'); openCloudflareModal(); };
+      $('bpHtpKey').onclick = () => { $('bayPadBackdrop').classList.remove('open'); triggerHoldThePressesUi(htpTeam); };
+      $('bpHoldKey').onclick = () => toggleHoldAll();
+    }
+
+    $('bayPadBtn').onclick = () => { $('bayPadBackdrop').classList.add('open'); renderBayPad(); };
+    $('bayPadCloseBtn').onclick = () => $('bayPadBackdrop').classList.remove('open');
+    $('bayPadBackdrop').onclick = (e) => { if (e.target === $('bayPadBackdrop')) $('bayPadBackdrop').classList.remove('open'); };
+    $('bpPrevBtn').onclick = () => { bayPadPage = Math.max(0, bayPadPage - 1); renderBayPad(); };
+    $('bpNextBtn').onclick = () => { bayPadPage += 1; renderBayPad(); };
 
     // v0.6 Saved Workspace Layouts (Photoshop-style Floating Palette presets in localStorage)
     $('layoutsBtn').onclick = () => {
