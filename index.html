@@ -614,29 +614,42 @@
     }
     .dm-popup.show { display: flex; }
 
-    /* Preflight Walkthrough */
+    /* v0.9.7 Video-Game Spotlight Interactive Walkthrough */
     .tour-highlight {
       outline: 2px solid var(--cyan) !important;
-      box-shadow: 0 0 0 5px rgba(56,189,248,.22), 0 0 24px rgba(56,189,248,.25) !important;
       position: relative;
       z-index: 20;
     }
+    .tour-spotlight {
+      position: fixed;
+      z-index: 240;
+      pointer-events: none;
+      border-radius: 12px;
+      border: 2px solid #38bdf8;
+      box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.72), 0 0 28px rgba(56, 189, 248, 0.55), inset 0 0 14px rgba(56, 189, 248, 0.22);
+      transition: top .28s cubic-bezier(.22,1,.36,1), left .28s cubic-bezier(.22,1,.36,1), width .28s cubic-bezier(.22,1,.36,1), height .28s cubic-bezier(.22,1,.36,1), opacity .2s ease;
+      display: none;
+      animation: tourPulse 1.8s ease-in-out infinite;
+    }
+    .tour-spotlight.open { display: block; }
+    @keyframes tourPulse {
+      0%, 100% { border-color: #38bdf8; box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.72), 0 0 22px rgba(56, 189, 248, 0.5), inset 0 0 12px rgba(56, 189, 248, 0.18); }
+      50% { border-color: #7dd3fc; box-shadow: 0 0 0 9999px rgba(2, 6, 23, 0.72), 0 0 36px rgba(56, 189, 248, 0.8), inset 0 0 16px rgba(56, 189, 248, 0.32); }
+    }
     .tour-card {
       position: fixed;
-      bottom: 18px;
-      left: 50%;
-      transform: translateX(-50%);
-      width: min(600px, calc(100vw - 28px));
-      background: #0f192b;
-      border: 1px solid var(--cyan);
-      border-radius: 12px;
+      width: min(440px, calc(100vw - 24px));
+      background: linear-gradient(165deg, #132038 0%, #0b1324 100%);
+      border: 1.5px solid #38bdf8;
+      border-radius: 14px;
       padding: 14px 16px;
-      box-shadow: 0 14px 40px rgba(0,0,0,.65), 0 0 22px rgba(56,189,248,.18);
-      z-index: 150;
+      box-shadow: 0 20px 54px rgba(0,0,0,.78), 0 0 26px rgba(56,189,248,.22);
+      z-index: 260;
       display: none;
+      transition: top .26s cubic-bezier(.22,1,.36,1), left .26s cubic-bezier(.22,1,.36,1);
     }
     .tour-card.open { display: block; }
-    .tour-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .tour-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
     .tour-step-pill {
       font-family: var(--mono);
       font-size: 10.5px;
@@ -647,11 +660,47 @@
       padding: 2px 8px;
       border-radius: 999px;
     }
-    .tour-title { font-size: 14px; font-weight: 700; color: #f8fafc; margin: 2px 0 6px; }
-    .tour-body { font-size: 12.5px; color: #cbd8ec; line-height: 1.5; margin-bottom: 11px; }
-    .tour-body code { background: #172338; padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 11.5px; color: #7dd3fc; }
+    .tour-dots {
+      display: flex;
+      gap: 4px;
+      align-items: center;
+      margin: 4px 0 8px;
+    }
+    .tour-dot {
+      height: 5px;
+      flex: 1;
+      border-radius: 999px;
+      background: rgba(148,163,184,.22);
+      cursor: pointer;
+      transition: background .2s ease;
+    }
+    .tour-dot.done { background: var(--green); }
+    .tour-dot.active { background: var(--cyan); box-shadow: 0 0 8px rgba(56,189,248,.65); }
+    .tour-title { font-size: 14.5px; font-weight: 700; color: #f8fafc; margin: 2px 0 6px; }
+    .tour-body { font-size: 12.2px; color: #cbd8ec; line-height: 1.52; margin-bottom: 10px; }
+    .tour-body code { background: #172338; padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 11px; color: #7dd3fc; }
+    .tour-objective {
+      display: none;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 10px;
+      border-radius: 9px;
+      margin-bottom: 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      border: 1px dashed rgba(251,191,36,.55);
+      background: rgba(251,191,36,.1);
+      color: #fde68a;
+    }
+    .tour-objective.show { display: flex; }
+    .tour-objective.complete {
+      border-style: solid;
+      border-color: rgba(52,211,153,.65);
+      background: rgba(16,185,129,.16);
+      color: #6ee7b7;
+    }
     .tour-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .tour-nav { display: flex; gap: 6px; align-items: center; }
+    .tour-nav { display: flex; gap: 6px; align-items: center; margin-left: auto; }
 
     /* v0.3 Controller's Chair (Protected Tower Halo) */
     .tower-zone {
@@ -1248,6 +1297,7 @@
       <span id="cfPill" class="pill" style="cursor:pointer" title="Click to open Cloudflare Workers AI Control Center (Test Connection, 6-Signal Auto-Dispatch, Neuron Guard &amp; Flux.1 Image Studio)">☁ CF: ready</span>
       <span id="flightCountPill" class="pill live" title="Active worker bays out of 10 tarmac slots">0 bays</span>
       <span id="clockPill" class="pill" title="Local tower wall clock">--:--:--</span>
+      <button id="tourBtn" class="btn-xs btn-primary" title="Launch the 10-step Interactive Spotlight Walkthrough (game-style guided onboarding)">🎓 Tour</button>
       <button id="helpBtn" class="btn-xs btn-encourage" title="Open searchable Memport Flight Manual, Glossary, and Interactive Tour">? Help</button>
       <button id="pollToggleBtn" class="btn-xs" title="Pause or resume automatic live state polling">Auto-Poll: ON</button>
       <button id="forceSyncBtn" class="btn-xs btn-primary" title="Force an immediate sync with Membot 8250, Membraine 8300, and Ollama">Sync</button>
@@ -1760,19 +1810,23 @@
     </div>
   </div>
 
-  <!-- INTERACTIVE PREFLIGHT WALKTHROUGH -->
-  <aside id="tourCard" class="tour-card" aria-label="Preflight Walkthrough">
+  <!-- v0.9.7 INTERACTIVE SPOTLIGHT WALKTHROUGH (VIDEO-GAME COACH MARKS) -->
+  <div id="tourSpotlight" class="tour-spotlight" aria-hidden="true"></div>
+  <aside id="tourCard" class="tour-card" aria-label="Interactive Spotlight Walkthrough">
     <div class="tour-top">
-      <span id="tourStepPill" class="tour-step-pill">PREFLIGHT 1 / 5</span>
-      <button id="tourExitBtn" class="btn-xs">Skip / Exit ✕</button>
+      <span id="tourStepPill" class="tour-step-pill">MISSION 1 / 10</span>
+      <button id="tourExitBtn" class="btn-xs" title="Exit the walkthrough anytime (Esc)">Exit Tour ✕</button>
     </div>
+    <div id="tourDots" class="tour-dots"></div>
     <div id="tourTitle" class="tour-title"></div>
     <div id="tourBody" class="tour-body"></div>
+    <div id="tourObjective" class="tour-objective"></div>
     <div class="tour-footer">
       <div id="tourActionSlot"></div>
       <div class="tour-nav">
         <button id="tourPrevBtn" class="btn-xs">← Back</button>
-        <button id="tourNextBtn" class="btn-xs btn-primary">Next →</button>
+        <button id="tourSkipStepBtn" class="btn-xs" style="display:none" title="Skip this interactive objective and jump to the next step">Skip ↷</button>
+        <button id="tourNextBtn" class="btn-xs btn-primary">Got it — Next →</button>
       </div>
     </div>
   </aside>
@@ -5632,7 +5686,7 @@
     $('helpModalDoneBtn').onclick = closeHelpModal;
     $('helpModalBackdrop').onclick = (e) => { if (e.target === $('helpModalBackdrop')) closeHelpModal(); };
     $('helpSearchInput').oninput = (e) => renderHelpSections(e.target.value);
-    $('startTourFromHelpBtn').onclick = () => { closeHelpModal(); tourIdx = 0; renderTour(); };
+    $('startTourFromHelpBtn').onclick = () => { closeHelpModal(); startTour(); };
     $('trailModalCloseBtn').onclick = () => $('trailModalBackdrop').classList.remove('open');
     $('trailModalBackdrop').onclick = (e) => { if (e.target === $('trailModalBackdrop')) $('trailModalBackdrop').classList.remove('open'); };
     $('resourcesModalCloseBtn').onclick = closeResourcesModal;
@@ -5871,89 +5925,295 @@
       }
     };
 
-    // Preflight Walkthrough (v0.4)
-    const TOUR_KEY = 'memport_preflight_done_v4';
+    // v0.9.7 Video-Game Interactive Spotlight Walkthrough (Coach Marks + Live Objectives!)
+    const TOUR_KEY = 'memport_preflight_done_v97';
     const TOUR_STEPS = [
       {
-        targetId: 'towerZone',
-        title: '1. Controller’s Chair (Guarded ATC Tower)',
-        body: 'Your core ATC cartridges (<code>antigravity-control</code> live transcript &amp; <code>antigravity-agent</code> carryover memory) live safely here—excluded from worker Auto-Claim and Team relays. Click either card anytime to search or browse.',
-        actionLabel: 'Inspect Core Memory Cart',
+        selector: '#towerZone',
+        title: '1. Welcome to Memport · Guarded ATC Tower',
+        body: 'You’re in the <b>Controller’s Chair</b>. Your core memory cartridges (<code>antigravity-agent</code> &amp; <code>antigravity-control</code>) live safely up here — physically excluded from worker Auto-Claim and Team relays so no stray agent can overwrite them.',
+        actionLabel: 'Inspect Core Memory',
         action: () => selectBay('carryover-core'),
       },
       {
-        targetId: 'colBays',
-        title: '2. Teams, Auto Relay & Floating Bay Palettes',
-        body: 'Launch the entire <code>✈ AI Newsroom</code> in one click with <code>▸ Launch Team</code> (in <code>AUTO</code> mode it runs <code>Researcher → Analyst → Journalist</code> hands-free with bounded follow-ups!). Use <code>🚦 Gate</code> to pause before any stage, <code>🌀 Wrap Up</code> to close tangents, or <code>❐</code> to detach a Floating Palette with Fuel &amp; Tool controls.',
-        actionLabel: 'Detach B01 Floating Palette',
-        action: () => openFloatingPalette('ai-researcher'),
+        selector: '.team-box',
+        title: '2. Team Decks · Flight Modes, 🚨 HTP & 🌅 Fresh Day',
+        body: 'Each team flies in <code>MANUAL</code>, <code>AUTO</code> (1 full pass), or <code>AUTOPILOT</code> (3-pass batch). Use <b>🚨 HTP</b> (<i>Hold the Presses!</i>) to stash current work and pivot immediately onto breaking priority, or <b>🌅 Fresh Day</b> each morning to sweep overnight cobwebs cleanly.',
       },
       {
-        targetId: 'colBays',
-        title: '3. Editable RSS Wire & Scoped Resources',
-        body: 'Click <code>📰 Feeds</code> on a team to add/probe custom RSS feeds, or open <code>📦 Resources</code> in the top bar to share Web Links, Files, Tools, and Connectors across <code>EVERYONE</code>, a <code>TEAM</code>, a <code>BAY</code>, or keep them strictly <code>🔒 USER ONLY</code>. With <b>Membraine 8300</b> online, Researcher reads full linked articles!',
-        actionLabel: 'Open Scoped Resources Manager',
-        action: () => openResourcesModal(),
-      },
-      {
-        targetId: 'colComms',
-        title: '4. Team Broadcasts, Cue Interjections & Job Tickets',
-        body: 'Broadcast to an entire team (<code>To: ✈ Team: AI Newsroom</code>), click any bay’s yellow <code>N cue</code> badge to drop a <b>Managing Editor Interjection</b> mid-handoff, or post tasks in <b>Job Tickets</b> (now with live Open-Meteo weather!).',
-        actionLabel: 'Pre-fill "Name Our Blog" Team Broadcast',
+        selector: 'button[data-undock]',
+        title: '3. Pop Out a Floating Bay Palette',
+        body: 'Every pilot bay detaches into a Photoshop-style Floating Palette with <b>Model</b>, <b>Fuel</b>, <b>Memory Aperture</b> (<code>🎯 Laser / ⚖ Balanced / 🔭 Deep</code>), <b>🔒 Local Only</b>, staged steering notes, and tool allowlists.',
+        objectiveText: 'Click the glowing ❐ button on a pilot bay card to detach its Floating Palette!',
+        doneText: 'Awesome! Floating Palette detached — notice Fuel, Memory Aperture & 🔒 Local Only inside.',
+        checkDone: () => Object.keys(state.floatingBays || {}).length > 0,
+        actionLabel: 'Do it for me (Open B01 ❐)',
         action: () => {
-          document.querySelector('.tab[data-rtab="comms"]').click();
-          $('msgFrom').value = 'managing-editor';
-          $('msgTo').value = 'team:ai-newsroom';
-          $('msgKind').value = 'order';
-          $('msgCond').value = 'green';
-          $('msgAutoTakeoff').checked = false;
-          $('msgText').value = 'Team broadcast: alongside today’s top AI stories, please pitch 3 great names for our publication and let the Journalist propose our winning masthead!';
-          toast('Pre-filled Team Broadcast — click Transmit ▸ whenever ready!');
+          const firstBay = (state.data?.bays || []).find(b => b.is_local_pilot)?.bay_id || 'ai-researcher';
+          openFloatingPalette(firstBay);
         },
       },
       {
-        targetId: 'colInspector',
-        title: '5. Day-Grouped Logs, Footprints & Shared Drafts + RSS',
-        body: 'Click any bay’s <code>▸ ticker</code> (or switch to <code>Mode: VERBOSE</code>) to inspect its full <b>Step Trail</b> and save reusable playbooks to its cart. Read completed posts with author bylines under <b>Drafts &amp; Docs (Shared)</b> or subscribe via <code>📡 RSS</code>!',
-        actionLabel: 'Open Shared Drafts & Docs',
-        action: () => document.querySelector('.tab[data-tab="drafts"]').click(),
+        selector: '.tab[data-tab="chat"]',
+        title: '4. Discord-Style Meeting Room & Ambient Mode',
+        body: 'Your crew collaborates in <code>#channel</code> with sequential <b>🟢 Ambient</b> listening, a hard <b>2-volley Anti-Ping-Pong cap</b>, a <b>3rd-Party Circle-Breaker</b>, collapsible inline tool/thought pills, <b>🧹 New Topic</b> clean-slate dividers, and non-destructive <b>💾 Export / 📦 Clear Chat</b>.',
+        objectiveText: 'Click the highlighted Chat Room tab to step inside the newsroom meeting!',
+        doneText: 'You’re in! Hover any agent comment for 👍 Encourage, 🌀 Elaborate & 📌 Pin as Rule.',
+        checkDone: () => state.activeTab === 'chat',
+        onEnter: () => {
+          // Close any open floating palette cleanly if it sits over center tabs
+          for (const k of Object.keys(state.floatingBays || {})) {
+            const p = document.getElementById(`fp-${k}`);
+            if (p) p.style.zIndex = 50;
+          }
+        },
       },
       {
-        targetId: 'helpBtn',
-        title: '6. Built-In Flight Manual & Master HOLD ALL',
-        body: 'Anytime you want to look up a control, click <code>? Help</code> for the searchable Flight Manual (or hover any button for a tooltip). And remember <code>⏸ HOLD ALL</code> in the top bar halts queued relays and auto-claims instantly!',
-        actionLabel: 'Peek at Flight Manual',
-        action: () => openHelpModal(),
+        selector: '.tab[data-tab="drafts"]',
+        title: '5. Editorial Desk (Slush Pile → ✅ Final → 📰 Published)',
+        body: 'Finished articles land here with author bylines, Flux headers, and live <code>📡 RSS</code>. Move stories across your desk from <b>📥 Slush</b> → <b>✏️ Editing</b> → <b>👀 Reviewed</b> → <b>✅ Final</b> (auto-copied to <code>drafts/final/</code>!).',
+        objectiveText: 'Click the highlighted Drafts & Docs (Shared) tab to inspect the Editorial Desk!',
+        doneText: 'Editorial Desk open! Notice the Slush / Editing / Reviewed / Final / Published filter strip.',
+        checkDone: () => state.activeTab === 'drafts',
+      },
+      {
+        selector: '.tab[data-tab="desk"]',
+        title: '6. 📥 My Desk · Agent Pop-Up DMs & Private Notes',
+        body: 'Agents can alert you directly via <code>DM_USER:</code> (triggering a live pop-up banner + optional OS notification). Below it sits your auto-saving <b>🔒 USER ONLY</b> private scratchpad with 1-click <code>→ Job Ticket / Radio</code> buttons.',
+        objectiveText: 'Click 📥 My Desk to open your operator inbox and private scratchpad!',
+        doneText: 'My Desk open — private notes stay 100% hidden from agents until you send them.',
+        checkDone: () => state.activeTab === 'desk',
+      },
+      {
+        selector: '.tab[data-rtab="tasklists"]',
+        title: '7. 📋 Team Tasklists & Preemptive Stash Stack',
+        body: 'Paste multi-line assignments (<code>@ai-researcher: ...</code>, <code>[parallel]</code>, <code>[gate]</code>) and let Memport’s background runner walk the crew down the checklist automatically — or fire <b>🚨 Hold the Presses!</b> to stash &amp; resume!',
+        objectiveText: 'Click the highlighted 📋 Tasklists tab in the right-hand rail!',
+        doneText: 'Tasklists open! Notice every active bay card also displays a live 🎮 Controller badge.',
+        checkDone: () => state.activeRightTab === 'tasklists',
+      },
+      {
+        selector: '#hangarBtn',
+        title: '8. 🏠 Team Hangars & 8 Safety-First Blueprints',
+        body: 'Keep your 10-slot tarmac lean! Park entire idle teams into the <b>Team Hangar</b> (preserving carts, models &amp; gates), roll them back out, or atomically swap teams — and deploy 8 built-in Safety-First Blueprints (PR Guardian, Polymath Colloquium, Office Manager, and more).',
+        objectiveText: 'Click 🏠 Hangar & Teams in the top bar to peek inside!',
+        doneText: 'Hangar open! Browse Team Hangar, 📋 Blueprints, Team Builder & Pilot Roster.',
+        checkDone: () => $('hangarModalBackdrop')?.classList.contains('open'),
+        onLeave: () => $('hangarModalBackdrop')?.classList.remove('open'),
+      },
+      {
+        selector: '#bayPadBtn',
+        title: '9. 🎛 Tactile Bay Pad (Hardware-Deck Command Mode)',
+        body: 'Want zero-clutter peripheral vision? Open the 3×3 <b>Tactile Bay Pad</b> — quiet recency pills at rest, glowing blue <code>• • •</code> bars when flying, live <b>☁ Cloudflare %</b> quota gauge, and a glowing red <b>🚨 Hold Presses</b> key!',
+        objectiveText: 'Click 🎛 Bay Pad in the top bar to open the Tactile Command Deck!',
+        doneText: 'Tactile Bay Pad open! Click any tile to inspect or hover its corner ▸ to launch.',
+        checkDone: () => $('bayPadBackdrop')?.classList.contains('open'),
+        onLeave: () => $('bayPadBackdrop')?.classList.remove('open'),
+      },
+      {
+        selector: '#cfPill',
+        title: '10. Hybrid Cloud Failover, 🛡️ Secret Guard & ⏸ HOLD ALL',
+        body: 'Click <b>☁ CF:</b> anytime for the live Cloudflare Model Catalog, Flux Image Studio, and <b>🧪 Test 429 Failover</b> (mid-flight model switching with 100% preserved Membot context!). Built-in <b>🛡️ secret_guard</b> keeps leaked keys off cloud &amp; carts — and <b>⏸ HOLD ALL</b> stops everything instantly. You’re cleared for takeoff!',
+        actionLabel: 'Open ☁ CF Control Center',
+        action: () => { closeTour(); openCloudflareModal(); },
       },
     ];
 
     let tourIdx = -1;
-    function clearTourHi() { document.querySelectorAll('.tour-highlight').forEach(e => e.classList.remove('tour-highlight')); }
+    let tourTimer = null;
+    const tourCompletedSteps = new Set();
+
+    function clearTourHi() {
+      document.querySelectorAll('.tour-highlight').forEach(e => e.classList.remove('tour-highlight'));
+    }
+
+    function getTourTarget(step) {
+      if (!step) return null;
+      if (step.selector) {
+        const el = document.querySelector(step.selector);
+        if (el) return el;
+      }
+      if (step.targetId && $(step.targetId)) return $(step.targetId);
+      return null;
+    }
+
+    function positionTourOverlay() {
+      const spot = $('tourSpotlight');
+      const card = $('tourCard');
+      if (tourIdx < 0 || tourIdx >= TOUR_STEPS.length || !card.classList.contains('open')) return;
+      const s = TOUR_STEPS[tourIdx];
+      const target = getTourTarget(s);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const cw = Math.min(440, vw - 24);
+      const ch = card.offsetHeight || 220;
+
+      if (target) {
+        const rect = target.getBoundingClientRect();
+        const pad = 6;
+        const sl = Math.max(4, rect.left - pad);
+        const st = Math.max(4, rect.top - pad);
+        const sw = Math.min(vw - sl - 4, rect.width + pad * 2);
+        const sh = Math.min(vh - st - 4, rect.height + pad * 2);
+        spot.style.left = `${sl}px`;
+        spot.style.top = `${st}px`;
+        spot.style.width = `${Math.max(24, sw)}px`;
+        spot.style.height = `${Math.max(24, sh)}px`;
+        spot.classList.add('open');
+
+        // Smart non-overlapping popover placement: right -> left -> bottom -> top -> bottom-right corner
+        let left = sl + sw + 16;
+        let top = st;
+        if (left + cw <= vw - 14) {
+          top = Math.min(Math.max(14, st), vh - ch - 14);
+        } else if (sl - cw - 16 >= 14) {
+          left = sl - cw - 16;
+          top = Math.min(Math.max(14, st), vh - ch - 14);
+        } else if (st + sh + ch + 18 <= vh - 14) {
+          left = Math.min(Math.max(14, sl), vw - cw - 14);
+          top = st + sh + 14;
+        } else if (st - ch - 18 >= 14) {
+          left = Math.min(Math.max(14, sl), vw - cw - 14);
+          top = st - ch - 14;
+        } else {
+          left = vw - cw - 16;
+          top = vh - ch - 16;
+        }
+        card.style.left = `${Math.max(12, Math.min(vw - cw - 12, left))}px`;
+        card.style.top = `${Math.max(12, Math.min(vh - ch - 12, top))}px`;
+      } else {
+        spot.classList.remove('open');
+        card.style.left = `${Math.max(12, (vw - cw) / 2)}px`;
+        card.style.top = `${Math.max(12, vh - ch - 24)}px`;
+      }
+    }
+
+    function updateTourObjectiveState() {
+      if (tourIdx < 0 || tourIdx >= TOUR_STEPS.length) return;
+      const s = TOUR_STEPS[tourIdx];
+      const objEl = $('tourObjective');
+      const nextBtn = $('tourNextBtn');
+      const skipBtn = $('tourSkipStepBtn');
+      const isLast = tourIdx === TOUR_STEPS.length - 1;
+
+      if (typeof s.checkDone === 'function') {
+        const done = tourCompletedSteps.has(tourIdx) || Boolean(s.checkDone());
+        if (done) tourCompletedSteps.add(tourIdx);
+        objEl.classList.add('show');
+        objEl.classList.toggle('complete', done);
+        objEl.innerHTML = done
+          ? `<span>✅</span><span>${esc(s.doneText || 'Objective complete! Click Continue.')}</span>`
+          : `<span>🎯</span><span><b>Objective:</b> ${esc(s.objectiveText || 'Complete the highlighted action')}</span>`;
+        nextBtn.disabled = !done;
+        nextBtn.className = done ? 'btn-xs btn-encourage' : 'btn-xs btn-primary';
+        nextBtn.textContent = done ? (isLast ? 'Cleared for Takeoff ✓' : 'Continue →') : 'Complete Objective…';
+        skipBtn.style.display = done ? 'none' : 'inline-block';
+      } else {
+        objEl.classList.remove('show', 'complete');
+        nextBtn.disabled = false;
+        nextBtn.className = isLast ? 'btn-xs btn-encourage' : 'btn-xs btn-primary';
+        nextBtn.textContent = isLast ? 'Cleared for Takeoff ✓' : 'Got it — Next →';
+        skipBtn.style.display = 'none';
+      }
+      renderTourDots();
+      positionTourOverlay();
+    }
+
+    function renderTourDots() {
+      const dotsEl = $('tourDots');
+      if (!dotsEl) return;
+      dotsEl.innerHTML = TOUR_STEPS.map((st, i) => {
+        const cls = i === tourIdx ? 'active' : (i < tourIdx || tourCompletedSteps.has(i) ? 'done' : '');
+        return `<div class="tour-dot ${cls}" data-tour-jump="${i}" title="Jump to Step ${i + 1}: ${esc(st.title)}"></div>`;
+      }).join('');
+      dotsEl.querySelectorAll('[data-tour-jump]').forEach(d => {
+        d.onclick = () => goToTourStep(Number(d.dataset.tourJump));
+      });
+    }
+
+    function goToTourStep(nextIdx) {
+      if (tourIdx >= 0 && tourIdx < TOUR_STEPS.length && typeof TOUR_STEPS[tourIdx].onLeave === 'function') {
+        try { TOUR_STEPS[tourIdx].onLeave(); } catch (_) {}
+      }
+      tourIdx = nextIdx;
+      renderTour();
+    }
+
     function renderTour() {
       clearTourHi();
-      if (tourIdx < 0 || tourIdx >= TOUR_STEPS.length) { $('tourCard').classList.remove('open'); return; }
+      if (tourTimer) { clearInterval(tourTimer); tourTimer = null; }
+      if (tourIdx < 0 || tourIdx >= TOUR_STEPS.length) {
+        $('tourCard').classList.remove('open');
+        $('tourSpotlight').classList.remove('open');
+        return;
+      }
       const s = TOUR_STEPS[tourIdx];
-      if ($(s.targetId)) $(s.targetId).classList.add('tour-highlight');
-      $('tourStepPill').textContent = `PREFLIGHT ${tourIdx + 1} / ${TOUR_STEPS.length}`;
+      if (typeof s.onEnter === 'function') {
+        try { s.onEnter(); } catch (_) {}
+      }
+      const target = getTourTarget(s);
+      if (target) {
+        target.classList.add('tour-highlight');
+        try { target.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' }); } catch (_) {}
+      }
+      $('tourStepPill').textContent = `MISSION ${tourIdx + 1} / ${TOUR_STEPS.length}`;
       $('tourTitle').textContent = s.title;
       $('tourBody').innerHTML = s.body;
       $('tourPrevBtn').disabled = tourIdx === 0;
-      $('tourNextBtn').textContent = tourIdx === TOUR_STEPS.length - 1 ? 'Cleared for Takeoff ✓' : 'Next →';
       const slot = $('tourActionSlot');
       slot.innerHTML = '';
       if (s.actionLabel) {
         const b = document.createElement('button');
         b.className = 'btn-xs btn-encourage';
         b.textContent = `▸ ${s.actionLabel}`;
-        b.onclick = s.action;
+        b.onclick = () => { s.action(); setTimeout(updateTourObjectiveState, 120); };
         slot.appendChild(b);
       }
       $('tourCard').classList.add('open');
+      updateTourObjectiveState();
+      setTimeout(positionTourOverlay, 60);
+      tourTimer = setInterval(updateTourObjectiveState, 260);
     }
-    function closeTour() { tourIdx = -1; clearTourHi(); $('tourCard').classList.remove('open'); try { localStorage.setItem(TOUR_KEY, '1'); } catch (_) {} }
+
+    function startTour() {
+      // Ensure Flight Deck mode is visible for full walkthrough clarity
+      if (document.body.classList.contains('desk-view')) applyViewMode(false);
+      tourCompletedSteps.clear();
+      goToTourStep(0);
+    }
+
+    function closeTour() {
+      if (tourIdx >= 0 && tourIdx < TOUR_STEPS.length && typeof TOUR_STEPS[tourIdx].onLeave === 'function') {
+        try { TOUR_STEPS[tourIdx].onLeave(); } catch (_) {}
+      }
+      tourIdx = -1;
+      if (tourTimer) { clearInterval(tourTimer); tourTimer = null; }
+      clearTourHi();
+      $('tourCard').classList.remove('open');
+      $('tourSpotlight').classList.remove('open');
+      try { localStorage.setItem(TOUR_KEY, '1'); } catch (_) {}
+    }
+
+    $('tourBtn').onclick = startTour;
     $('tourExitBtn').onclick = closeTour;
-    $('tourPrevBtn').onclick = () => { if (tourIdx > 0) { tourIdx--; renderTour(); } };
-    $('tourNextBtn').onclick = () => { if (tourIdx < TOUR_STEPS.length - 1) { tourIdx++; renderTour(); } else { closeTour(); toast('Cleared for takeoff!'); } };
+    $('tourPrevBtn').onclick = () => { if (tourIdx > 0) goToTourStep(tourIdx - 1); };
+    $('tourSkipStepBtn').onclick = () => {
+      tourCompletedSteps.add(tourIdx);
+      if (tourIdx < TOUR_STEPS.length - 1) goToTourStep(tourIdx + 1);
+      else { closeTour(); toast('Cleared for takeoff! 🛫'); }
+    };
+    $('tourNextBtn').onclick = () => {
+      if (tourIdx < TOUR_STEPS.length - 1) goToTourStep(tourIdx + 1);
+      else { closeTour(); toast('🎓 Walkthrough complete — cleared for takeoff! 🛫'); }
+    };
+    window.addEventListener('resize', positionTourOverlay);
+    document.addEventListener('keydown', (e) => {
+      if (tourIdx < 0) return;
+      if (e.key === 'Escape') closeTour();
+      else if (e.key === 'Enter' && !$('tourNextBtn').disabled && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
+        $('tourNextBtn').click();
+      }
+    });
 
     (async () => {
       try {
