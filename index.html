@@ -1231,7 +1231,7 @@
   <header>
     <div class="brand">
       <span class="brand-dot"></span>
-      <span>MEMPORT v0.9.5 <small>// AGENTIC OS OVERLAY · TASKLISTS · HOLD THE PRESSES · 429 FAILOVER · SECRET GUARD · MCP</small></span>
+      <span>MEMPORT v0.9.6 <small>// AGENTIC OS OVERLAY · EDITORIAL DESK · FRESH DAY · TASKLISTS · HOLD THE PRESSES · BAY PAD · MCP</small></span>
     </div>
     <div class="hdr-right">
       <button id="viewModeBtn" class="btn-xs" title="Toggle between Flight Deck (full ATC telemetry) and Desk View (calm Apple-meets-Tufte studio preview)">🖥 Desk View</button>
@@ -1333,6 +1333,16 @@
 
       <!-- TAB: CART -->
       <div id="tab-cart" class="tab-pane" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+        <div id="draftStageBar" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 12px;border-bottom:1px solid var(--border);background:rgba(13,20,34,.82);font-size:11px">
+          <span style="font-size:10px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;margin-right:3px">Desk:</span>
+          <button class="btn-xs btn-primary" data-dstage="all">All</button>
+          <button class="btn-xs" data-dstage="draft" title="Fresh unreviewed drafts (the Slush Pile)">📥 Slush</button>
+          <button class="btn-xs" data-dstage="editing" title="Currently being edited or revised">✏️ Editing</button>
+          <button class="btn-xs" data-dstage="reviewed" title="Reviewed by Managing Editor, ready for final sign-off">👀 Reviewed</button>
+          <button class="btn-xs" data-dstage="final" title="Approved Final Drafts (copied to drafts/final/)">✅ Final</button>
+          <button class="btn-xs" data-dstage="published" title="Published stories (copied to drafts/final/)">📰 Published</button>
+          <button class="btn-xs" data-dstage="archived" title="Archived / tucked off the main desk">📦 Archive</button>
+        </div>
         <div class="toolbar">
           <select id="cartSwitchSelect" style="max-width:225px;font-family:var(--mono);font-size:11px" title="Switch mounted/disk Membot cartridge to inspect or search (includes Concept Clusters &amp; Shared Team Blackboards)"></select>
           <input id="cartSearchInput" type="text" class="grow" placeholder="Semantic membox_search on selected cart…" />
@@ -1353,6 +1363,8 @@
             <button id="chatAmbientBtn" class="btn-xs" title="Toggle Ambient Room Listener: agents watch for new teammate messages sequentially and choose to speak or reply silently with [PASS]">🟢 Ambient: OFF</button>
             <button id="chatTimeoutBtn" class="btn-xs btn-danger" style="display:none" title="Big Red Time Out! Immediately pauses Ambient Room and stands down any in-flight ambient reply">✋ Time Out!</button>
             <button id="chatNewTopicBtn" class="btn-xs" title="Insert a clean New Topic cutoff divider so agents only read messages after this point (clears stale yesterday thread gravity!)">🧹 New Topic</button>
+            <button id="chatExportBtn" class="btn-xs" title="Export this channel's transcript to drafts/chat-archives/ and download as Markdown">💾 Export</button>
+            <button id="chatClearBtn" class="btn-xs" title="Safely archive this channel to drafts/chat-archives/ first, then clear the Chat Room screen for a fresh slate">📦 Clear Chat</button>
             <button id="chatChipsBtn" class="btn-xs" title="Optional Speaking Chips Budget: cap each agent to 3 unprompted ambient statements per 15 min window ([PASS] saves chips!)">🎟 Chips: OFF</button>
             <button id="chatFastModelBtn" class="btn-xs" title="Quick-switch active team pilots between qwen2.5:14b (5-10s in-VRAM chat) and gemma4:31b (deep writing)">⚡ Fast Chat</button>
             <button id="chatWrapUpBtn" class="btn-xs btn-elaborate" title="Send Producer Wrap-Up signal to the active channel's team">🌀 Wrap Up</button>
@@ -1376,6 +1388,16 @@
 
       <!-- TAB: FLIGHT LOG & LIVE TRANSCRIPT -->
       <div id="tab-transcript" class="tab-pane" style="display:none;flex-direction:column;flex:1;min-height:0;">
+        <div id="draftStageBar" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 12px;border-bottom:1px solid var(--border);background:rgba(13,20,34,.82);font-size:11px">
+          <span style="font-size:10px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;margin-right:3px">Desk:</span>
+          <button class="btn-xs btn-primary" data-dstage="all">All</button>
+          <button class="btn-xs" data-dstage="draft" title="Fresh unreviewed drafts (the Slush Pile)">📥 Slush</button>
+          <button class="btn-xs" data-dstage="editing" title="Currently being edited or revised">✏️ Editing</button>
+          <button class="btn-xs" data-dstage="reviewed" title="Reviewed by Managing Editor, ready for final sign-off">👀 Reviewed</button>
+          <button class="btn-xs" data-dstage="final" title="Approved Final Drafts (copied to drafts/final/)">✅ Final</button>
+          <button class="btn-xs" data-dstage="published" title="Published stories (copied to drafts/final/)">📰 Published</button>
+          <button class="btn-xs" data-dstage="archived" title="Archived / tucked off the main desk">📦 Archive</button>
+        </div>
         <div class="toolbar">
           <input id="convIdInput" type="text" class="grow" placeholder="Optional Antigravity conv ID (e.g., dae6e909)…" />
           <div class="mode-switch" title="Filter Flight Log by day">
@@ -1399,6 +1421,16 @@
             <button id="saveMastheadBtn" class="btn-xs btn-takeoff" style="display:none">✓ Save</button>
             <button id="pitchBlogNameBtn" class="btn-xs btn-elaborate" title="Ask the AI Newsroom crew in Chat to pitch &amp; debate publication names!">🏷 Name Blog</button>
           </div>
+        </div>
+        <div id="draftStageBar" style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:5px 12px;border-bottom:1px solid var(--border);background:rgba(13,20,34,.82);font-size:11px">
+          <span style="font-size:10px;font-family:var(--mono);color:var(--muted);text-transform:uppercase;margin-right:3px">Desk:</span>
+          <button class="btn-xs btn-primary" data-dstage="all">All</button>
+          <button class="btn-xs" data-dstage="draft" title="Fresh unreviewed drafts (the Slush Pile)">📥 Slush</button>
+          <button class="btn-xs" data-dstage="editing" title="Currently being edited or revised">✏️ Editing</button>
+          <button class="btn-xs" data-dstage="reviewed" title="Reviewed by Managing Editor, ready for final sign-off">👀 Reviewed</button>
+          <button class="btn-xs" data-dstage="final" title="Approved Final Drafts (copied to drafts/final/)">✅ Final</button>
+          <button class="btn-xs" data-dstage="published" title="Published stories (copied to drafts/final/)">📰 Published</button>
+          <button class="btn-xs" data-dstage="archived" title="Archived / tucked off the main desk">📦 Archive</button>
         </div>
         <div class="toolbar">
           <div class="mode-switch" title="Filter Drafts &amp; Docs by All, Selected Team, or Selected Bay">
@@ -1457,7 +1489,10 @@
     <section id="colComms" class="col">
       <div class="col-hdr">
         <span>ATC Radio &amp; Job Board</span>
-        <span id="openCommsPill" style="font-family:var(--mono);font-size:11px;color:var(--amber)">0 open</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span id="openCommsPill" style="font-family:var(--mono);font-size:11px;color:var(--amber)">0 open</span>
+          <button id="clearAllCuesBtn" class="btn-xs" title="Resolve all stale open cues across the Radio Bus in one click">✓ Clear Cues</button>
+        </div>
       </div>
       <div class="tabs">
         <button class="tab active" data-rtab="comms">Comms &amp; Steering</button>
@@ -3720,6 +3755,7 @@
             <div class="team-controls">
               <button class="btn-xs btn-takeoff" data-tlaunch="${esc(t.team_id)}" ${running ? 'disabled' : ''}>▸ Launch Team</button>
               <button class="btn-xs btn-danger" data-thtp="${esc(t.team_id)}" style="background:rgba(248,113,113,.14);border-color:rgba(248,113,113,.55);color:#fecaca" title="Hold the Presses! Immediately stash current work into Pending/Stash, pivot the entire crew onto a Priority-0 breaking task, and resume stashed work automatically when done!">🚨 HTP</button>
+              ${!running ? `<button class="btn-xs" data-tfreshday="${esc(t.team_id)}" title="Fresh Day Reset: resolve stale open cues, clear pending/stashed tasks, release locks &amp; drop a clean morning topic cutoff">🌅 Fresh Day</button>` : ''}
               ${completed ? `<button class="btn-xs btn-encourage" data-tack="${esc(t.team_id)}" title="Acknowledge finished mission and release Team task-lock for other operators &amp; Job Tickets">✓ Ack &amp; Release</button>` : ''}
               ${holding ? `<button class="btn-xs btn-elaborate" data-tresume="${esc(t.team_id)}">▸ Clear Gate (${esc(t.pending_bay_id)})</button>` : ''}
               ${(running || holding) ? `<button class="btn-xs btn-elaborate" data-twrapup="${esc(t.team_id)}" title="Producer Wrap-Up: halt follow-up detours and advance straight to closing draft">🌀 Wrap Up</button>` : ''}
@@ -3814,6 +3850,20 @@
       });
       document.querySelectorAll('button[data-thtp]').forEach(btn => {
         btn.onclick = () => triggerHoldThePressesUi(btn.dataset.thtp);
+      });
+      document.querySelectorAll('button[data-tfreshday]').forEach(btn => {
+        btn.onclick = async () => {
+          const tid = btn.dataset.tfreshday;
+          if (!confirm(`🌅 Start a Fresh Day for ${tid}?\n\n• Resolves all stale open cues for this team\n• Clears stashed / paused pending tasklists\n• Releases lingering COMPLETED locks to IDLE\n• Inserts a clean morning topic divider\n\n(Your Membot cartridges & drafts are untouched!)`)) return;
+          const r = await api(`/api/team/${encodeURIComponent(tid)}/fresh-day`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ clear_chat: false }),
+          });
+          toast(r.ok ? r.message : (r.error || 'Fresh Day reset failed'));
+          await refreshState();
+          if (state.activeTab === 'chat') await loadChatRoom(true);
+        };
       });
       document.querySelectorAll('button[data-tresumestash]').forEach(btn => {
         btn.onclick = async () => {
@@ -4146,18 +4196,36 @@
         if (rssL) rssL.href = `/feeds/${encodeURIComponent(activeTeam.team_id)}.xml`;
       }
 
-      // Apply Drafts filter: all | team | bay
-      let filtered = drafts;
+      // Apply Drafts filter: all | team | bay AND Editorial Desk stage filter (all | draft | editing | reviewed | final | published | archived)
+      const stageFilter = state.draftStageFilter || 'all';
+      const stageIcons = { draft: '📥', editing: '✏️', reviewed: '👀', final: '✅', published: '📰', archived: '📦' };
+      const stageCounts = { all: 0, draft: 0, editing: 0, reviewed: 0, final: 0, published: 0, archived: 0 };
+      let baseList = drafts;
       if (state.draftFilter === 'team' && activeTeam) {
-        filtered = drafts.filter(d => d.team_id === activeTeam.team_id || !d.is_post);
+        baseList = drafts.filter(d => d.team_id === activeTeam.team_id || !d.is_post);
       } else if (state.draftFilter === 'bay' && selBay) {
-        filtered = drafts.filter(d => d.bay_id === selBay.bay_id || (d.author || '').includes(selBay.bay_id));
+        baseList = drafts.filter(d => d.bay_id === selBay.bay_id || (d.author || '').includes(selBay.bay_id));
       }
+      for (const d of baseList) {
+        const stg = d.editorial_status || 'draft';
+        if (stg !== 'archived') stageCounts.all += 1;
+        if (stageCounts[stg] !== undefined) stageCounts[stg] += 1;
+      }
+      document.querySelectorAll('#draftStageBar [data-dstage]').forEach(btn => {
+        const key = btn.dataset.dstage;
+        btn.classList.toggle('btn-primary', key === stageFilter);
+        const baseLbl = { all: 'All', draft: '📥 Slush', editing: '✏️ Editing', reviewed: '👀 Reviewed', final: '✅ Final', published: '📰 Published', archived: '📦 Archive' }[key] || key;
+        const cnt = stageCounts[key] || 0;
+        btn.textContent = cnt ? `${baseLbl} (${cnt})` : baseLbl;
+      });
+      let filtered = stageFilter === 'all'
+        ? baseList.filter(d => (d.editorial_status || 'draft') !== 'archived')
+        : baseList.filter(d => (d.editorial_status || 'draft') === stageFilter);
 
       const sel = $('draftSelect');
       const prev = sel.value;
       if (!filtered.length) {
-        sel.innerHTML = `<option value="">No drafts matched filter (${esc(state.draftFilter)})</option>`;
+        sel.innerHTML = `<option value="">No items in ${esc(stageFilter === 'all' ? 'active desk' : stageFilter)} (${esc(state.draftFilter)})</option>`;
         return;
       }
 
@@ -4176,15 +4244,19 @@
       for (const dk of Object.keys(byDay).sort().reverse()) {
         html += `<optgroup label="📰 ${esc(friendlyDayLabel(dk))}">`;
         html += byDay[dk].map(d => {
-          const shortTitle = (d.title || d.name).slice(0, 52);
+          const stIco = stageIcons[d.editorial_status || 'draft'] || '📥';
+          const shortTitle = (d.title || d.name).slice(0, 48);
           const tm = (d.local_time || '').slice(11) || d.name;
-          return `<option value="${esc(d.rel_path)}">${esc(tm)} · ${esc(shortTitle)} (${d.size_kb} KB)</option>`;
+          return `<option value="${esc(d.rel_path)}">${stIco} ${esc(tm)} · ${esc(shortTitle)} (${d.size_kb} KB)</option>`;
         }).join('');
         html += `</optgroup>`;
       }
       if (docs.length) {
         html += `<optgroup label="📘 Docs, Briefs &amp; Roadmaps">`;
-        html += docs.map(d => `<option value="${esc(d.rel_path)}">${esc(d.name)} (${d.size_kb} KB)</option>`).join('');
+        html += docs.map(d => {
+          const stIco = stageIcons[d.editorial_status || 'draft'] || '📘';
+          return `<option value="${esc(d.rel_path)}">${stIco} ${esc(d.name)} (${d.size_kb} KB)</option>`;
+        }).join('');
         html += `</optgroup>`;
       }
       sel.innerHTML = html;
@@ -4414,15 +4486,48 @@
       const dayTag = res.is_post
         ? (isToday ? `<span class="by-today">● TODAY'S DRAFT</span>` : `<span class="by-prev">◷ PRIOR DAY (${esc(res.date_day)})</span>`)
         : `<span class="by-today">📘 SHARED DOC</span>`;
+      const curStage = res.editorial_status || 'draft';
+      const stages = [
+        ['draft', '📥 Slush'],
+        ['editing', '✏️ Editing'],
+        ['reviewed', '👀 Reviewed'],
+        ['final', '✅ Final'],
+        ['published', '📰 Published'],
+        ['archived', '📦 Archive'],
+      ];
       const byline = `
-        <div class="draft-byline">
+        <div class="draft-byline" style="flex-wrap:wrap;gap:6px">
           ${dayTag}
           <span><b>Author:</b> ${esc(res.author || 'workspace doc')}</span>
           <span><b>Saved:</b> ${esc(res.local_time || res.generated_at)}</span>
           ${res.has_email_html ? `<span class="tag" style="color:var(--green)">.email.html ready</span>` : ''}
+          ${res.final_path ? `<span class="tag" style="color:var(--green);border-color:rgba(52,211,153,.5)" title="Promoted copy saved at ${esc(res.final_path)}">✓ in drafts/final/</span>` : ''}
+        </div>
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px 10px;margin-bottom:10px;border-radius:8px;background:rgba(15,23,42,.75);border:1px solid var(--border)">
+          <span style="font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase">Move on Desk:</span>
+          ${stages.map(([k, lbl]) => `<button class="btn-xs ${curStage === k ? 'btn-encourage' : ''}" data-set-dstatus="${k}" title="${k === 'final' || k === 'published' ? 'Promotes & copies scrubbed .md + .email.html into drafts/final/' : `Mark as ${lbl}`}">${lbl}</button>`).join('')}
         </div>
       `;
       $('draftContent').innerHTML = `${byline}<div class="draft-body">${res.html}</div>`;
+      $('draftContent').querySelectorAll('[data-set-dstatus]').forEach(btn => {
+        btn.onclick = async () => {
+          const nextSt = btn.dataset.setDstatus;
+          const r = await api('/api/drafts/status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: rel, status: nextSt }),
+          });
+          if (r.ok) {
+            toast(r.final_path && (nextSt === 'final' || nextSt === 'published')
+              ? `✅ Moved to ${nextSt.toUpperCase()} & promoted → ${r.final_path}!`
+              : `Moved draft → ${nextSt.toUpperCase()}`);
+            await refreshState();
+            await loadDraft();
+          } else {
+            toast(r.error || 'Could not update draft status');
+          }
+        };
+      });
     }
 
     async function sendCue(payload) {
@@ -5444,6 +5549,61 @@
         await loadChatRoom(true);
       }
     };
+    $('chatExportBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      const r = await api('/api/chat/export', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan, include_archived: false }),
+      });
+      if (r.ok) {
+        try {
+          const blob = new Blob([r.markdown || ''], { type: 'text/markdown;charset=utf-8' });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = r.filename || `chat-${chan}.md`;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+        } catch (_) {}
+        toast(`💾 Exported ${r.count} message(s) → ${r.rel_path}!`);
+      } else {
+        toast(r.error || 'Export failed');
+      }
+    };
+    $('chatClearBtn').onclick = async () => {
+      const chan = state.activeChatChannel || 'ai-newsroom';
+      if (!confirm(`📦 Archive & Clear #${chan}?\n\nA full Markdown copy will be saved safely in drafts/chat-archives/ first, then the chat screen will be cleared for a fresh slate!`)) return;
+      const r = await api('/api/chat/clear', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ channel: chan, archive: true }),
+      });
+      if (r.ok) {
+        toast(`📦 Archived ${r.cleared_count} message(s) → ${r.archive_file} & cleared #${chan}!`);
+        await refreshState();
+        await loadChatRoom(true);
+      } else {
+        toast(r.error || 'Clear chat failed');
+      }
+    };
+    $('clearAllCuesBtn').onclick = async () => {
+      if (!confirm('✓ Resolve all open cues in the ATC Radio Bus?')) return;
+      const r = await api('/api/comms/clear', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json'},
+        body: '{}',
+      });
+      if (r.ok) {
+        toast(`✓ Cleared ${r.cleared || 0} open cue(s)!`);
+        await refreshState();
+      }
+    };
+    document.querySelectorAll('#draftStageBar [data-dstage]').forEach(btn => {
+      btn.onclick = () => {
+        state.draftStageFilter = btn.dataset.dstage;
+        renderDraftList();
+      };
+    });
     $('chatChipsBtn').onclick = async () => {
       const chan = state.activeChatChannel || 'ai-newsroom';
       const cur = (state.data?.ambient_rooms || {})[chan] || {};

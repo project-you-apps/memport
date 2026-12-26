@@ -650,7 +650,17 @@ CREATE TABLE IF NOT EXISTS tasklist_items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasklist_items_tl ON tasklist_items(tasklist_id, seq);
+
+CREATE TABLE IF NOT EXISTS draft_meta (
+    rel_path TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'draft',
+    notes TEXT NOT NULL DEFAULT '',
+    final_path TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
+
+DRAFT_STATUSES: tuple[str, ...] = ("draft", "editing", "reviewed", "final", "published", "archived")
 
 MEMORY_APERTURES: dict[str, dict[str, Any]] = {
     "laser": {"label": "🎯 Laser (top-3)", "top_k": 3, "hot_k": 5},
@@ -786,10 +796,12 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 conn.execute(f"ALTER TABLE hangar ADD COLUMN {col} {ddl}")
 
         now = utc_now()
-        # Forward-migrate chat_messages for v0.9.5 inline collapsible tool & thinking pills
+        # Forward-migrate chat_messages for v0.9.5 inline collapsible tool & thinking pills and v0.9.6 non-destructive archive/clear
         cmcols = {row[1] for row in conn.execute("PRAGMA table_info(chat_messages)").fetchall()}
         if "meta_json" not in cmcols:
             conn.execute("ALTER TABLE chat_messages ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+        if "archived" not in cmcols:
+            conn.execute("ALTER TABLE chat_messages ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
 
         # Startup orphan recovery: any bay left IN_FLIGHT/HOLDING or tasklist item left in_flight across a restart is cleanly reset
         conn.execute(
@@ -3318,18 +3330,18 @@ def _execute_bay_flight(
                     team_shared_cart = (tmeta["shared_cart_id"] or "").strip()
 
         # Inject recent Chat Room messages when replying inside a channel so pilots actually hear teammates!
-        # Respect the latest '══ NEW TOPIC' cutoff divider so stale yesterday threads never bleed into fresh meetings!
+        # Respect the latest '══ NEW TOPIC' cutoff divider & archived=0 so stale yesterday threads never bleed into fresh meetings!
         if is_chat_reply and chat_origin_chan:
             with _DB_LOCK, get_db() as conn:
                 r_cut = conn.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND text LIKE '══ NEW TOPIC%'",
+                    "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND archived = 0 AND text LIKE '══ NEW TOPIC%'",
                     (chat_origin_chan,),
                 ).fetchone()
                 cutoff_id = int(r_cut[0]) if r_cut else 0
                 recent_chat = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? AND id > ? ORDER BY id DESC LIMIT 10",
+                        "SELECT sender, sender_kind, model, text, created_at FROM chat_messages WHERE channel = ? AND archived = 0 AND id > ? ORDER BY id DESC LIMIT 10",
                         (chat_origin_chan, cutoff_id),
                     ).fetchall()
                 ]
@@ -4946,16 +4958,16 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                         [a["bay_id"] for a in agents],
                     ).fetchall()
                     last_msg = conn.execute(
-                        "SELECT id, sender, sender_kind FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT 1",
+                        "SELECT id, sender, sender_kind FROM chat_messages WHERE channel = ? AND archived = 0 ORDER BY id DESC LIMIT 1",
                         (chan,),
                     ).fetchone()
                     last_human = conn.execute(
-                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND (sender_kind = 'human' OR text LIKE '══ NEW TOPIC%')",
+                        "SELECT COALESCE(MAX(id), 0) FROM chat_messages WHERE channel = ? AND archived = 0 AND (sender_kind = 'human' OR text LIKE '══ NEW TOPIC%')",
                         (chan,),
                     ).fetchone()
                     last_human_id = int(last_human[0]) if last_human else 0
                     since_human_rows = conn.execute(
-                        "SELECT sender FROM chat_messages WHERE channel = ? AND sender_kind = 'agent' AND id > ?",
+                        "SELECT sender FROM chat_messages WHERE channel = ? AND archived = 0 AND sender_kind = 'agent' AND id > ?",
                         (chan, last_human_id),
                     ).fetchall()
                 if not last_msg:
@@ -5650,9 +5662,103 @@ def _parse_draft_meta(path: Path, text: str | None = None) -> dict[str, Any]:
     }
 
 
+def get_draft_meta_map() -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        with _DB_LOCK, get_db() as conn:
+            for r in conn.execute("SELECT * FROM draft_meta").fetchall():
+                out[r["rel_path"]] = dict(r)
+    except Exception:
+        pass
+    return out
+
+
+def set_draft_editorial_status(rel_path: str, status: str, notes: str = "") -> dict[str, Any]:
+    st = (status or "draft").strip().lower()
+    if st not in DRAFT_STATUSES:
+        raise ValueError(f"Invalid editorial status '{st}'. Choose from: {', '.join(DRAFT_STATUSES)}")
+    clean_rel = rel_path.replace("\\", "/").lstrip("/")
+    info = read_draft_file(clean_rel)
+    if not info:
+        raise ValueError(f"Draft not found: {rel_path}")
+    now = utc_now()
+    final_rel = ""
+    if st in ("final", "published"):
+        final_dir = DRAFTS_DIR / "final"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        src_name = Path(info["rel_path"]).name
+        dest_md = final_dir / src_name
+        safe_md, _ = _guard_redact(info.get("markdown") or "")
+        dest_md.write_text(safe_md, encoding="utf-8")
+        final_rel = str(dest_md.relative_to(TESTBED_DIR)).replace("\\", "/")
+        if MD_TO_EMAIL and MD_TO_EMAIL.exists():
+            try:
+                subprocess.run(
+                    [sys.executable, str(MD_TO_EMAIL), str(dest_md)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+    with _DB_LOCK, get_db() as conn:
+        existing = conn.execute("SELECT final_path FROM draft_meta WHERE rel_path = ?", (info["rel_path"],)).fetchone()
+        keep_final = final_rel or (existing["final_path"] if existing else "")
+        conn.execute(
+            """
+            INSERT INTO draft_meta (rel_path, status, notes, final_path, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(rel_path)
+            DO UPDATE SET status = excluded.status,
+                          notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE draft_meta.notes END,
+                          final_path = excluded.final_path,
+                          updated_at = excluded.updated_at
+            """,
+            (info["rel_path"], st, (notes or "").strip()[:400], keep_final, now),
+        )
+        conn.commit()
+    return {"ok": True, "rel_path": info["rel_path"], "status": st, "final_path": keep_final, "updated_at": now}
+
+
+def export_chat_markdown(channel: str, *, include_archived: bool = False) -> dict[str, Any]:
+    chan = (channel or "ai-newsroom").strip() or "ai-newsroom"
+    with _DB_LOCK, get_db() as conn:
+        if include_archived:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM chat_messages WHERE channel = ? ORDER BY id ASC", (chan,)).fetchall()]
+        else:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM chat_messages WHERE channel = ? AND archived = 0 ORDER BY id ASC", (chan,)).fetchall()]
+    arch_dir = DRAFTS_DIR / "chat-archives"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    safe_c = re.sub(r"[^a-zA-Z0-9._-]+", "-", chan).strip("-") or "chat"
+    fname = f"chat-{safe_c}-{stamp}.md"
+    lines = [
+        f"# Memport Chat Archive — #{chan}",
+        f"*Exported: {utc_now()} · Messages: {len(rows)}*",
+        "",
+        "---",
+        "",
+    ]
+    for r in rows:
+        mdl = f" (`{r['model']}`)" if r.get("model") else ""
+        ref = f" · ref `{r['ref']}`" if r.get("ref") else ""
+        lines.append(f"### {r['sender']}{mdl} — `{r['created_at']}`{ref}")
+        lines.append("")
+        safe_txt, _ = _guard_redact(str(r.get("text") or ""))
+        lines.append(safe_txt)
+        lines.append("")
+    md_out = "\n".join(lines)
+    out_path = arch_dir / fname
+    out_path.write_text(md_out, encoding="utf-8")
+    rel = str(out_path.relative_to(TESTBED_DIR)).replace("\\", "/")
+    return {"ok": True, "channel": chan, "count": len(rows), "filename": fname, "rel_path": rel, "markdown": md_out}
+
+
 def list_draft_files() -> list[dict[str, Any]]:
     DRAFTS_DIR.mkdir(parents=True, exist_ok=True)
     bay_to_team: dict[str, str] = {}
+    meta_map = get_draft_meta_map()
     try:
         with _DB_LOCK, get_db() as conn:
             for r in conn.execute("SELECT bay_id, team_id FROM bays").fetchall():
@@ -5669,7 +5775,7 @@ def list_draft_files() -> list[dict[str, Any]]:
             if p not in files:
                 files.append(p)
     out = []
-    for p in files[:30]:
+    for p in files[:45]:
         st = p.stat()
         rel = str(p.relative_to(TESTBED_DIR)).replace("\\", "/")
         meta = _parse_draft_meta(p)
@@ -5680,6 +5786,8 @@ def list_draft_files() -> list[dict[str, Any]]:
                 tid = "ai-newsroom"
             elif p.name.startswith("polymath-"):
                 tid = "polymath-lab"
+        dm = meta_map.get(rel) or {}
+        ed_status = dm.get("status") or "draft"
         out.append(
             {
                 "name": p.name,
@@ -5692,6 +5800,9 @@ def list_draft_files() -> list[dict[str, Any]]:
                 "date_day": meta["date_day"],
                 "local_time": meta["local_time"],
                 "is_post": meta["is_post"],
+                "editorial_status": ed_status,
+                "editorial_notes": dm.get("notes") or "",
+                "final_path": dm.get("final_path") or "",
                 "size_kb": round(st.st_size / 1024.0, 1),
                 "mtime": datetime.fromtimestamp(st.st_mtime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "has_email_html": p.with_suffix(".email.html").exists(),
@@ -5719,6 +5830,7 @@ def read_draft_file(rel_path: str) -> dict[str, Any] | None:
         return None
     text = full.read_text(encoding="utf-8", errors="replace")
     meta = _parse_draft_meta(full, text)
+    dm = get_draft_meta_map().get(clean) or {}
     return {
         "name": full.name,
         "rel_path": clean,
@@ -5728,6 +5840,9 @@ def read_draft_file(rel_path: str) -> dict[str, Any] | None:
         "date_day": meta["date_day"],
         "local_time": meta["local_time"],
         "is_post": meta["is_post"],
+        "editorial_status": dm.get("status") or "draft",
+        "editorial_notes": dm.get("notes") or "",
+        "final_path": dm.get("final_path") or "",
         "has_email_html": full.with_suffix(".email.html").exists(),
         "markdown": text,
         "html": render_simple_markdown(text),
@@ -6395,7 +6510,8 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.9.5",
+        "version": "0.9.6",
+        "draft_statuses": list(DRAFT_STATUSES),
         "secret_guard_enabled": _SECRET_GUARD is not None,
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
@@ -6615,7 +6731,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.5", "secret_guard": _SECRET_GUARD is not None, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.6", "secret_guard": _SECRET_GUARD is not None, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/tasklists":
@@ -6676,17 +6792,33 @@ class MemportHandler(BaseHTTPRequestHandler):
         if path == "/api/chat":
             chan = qs.get("channel", ["ai-newsroom"])[0].strip() or "ai-newsroom"
             limit = min(120, max(1, int(qs.get("limit", ["60"])[0])))
+            include_arch = qs.get("include_archived", ["0"])[0] in ("1", "true", "yes")
             with _DB_LOCK, get_db() as conn:
-                rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT * FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT ?",
-                        (chan, limit),
-                    ).fetchall()
-                ]
+                if include_arch:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM chat_messages WHERE channel = ? ORDER BY id DESC LIMIT ?",
+                            (chan, limit),
+                        ).fetchall()
+                    ]
+                else:
+                    rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT * FROM chat_messages WHERE channel = ? AND archived = 0 ORDER BY id DESC LIMIT ?",
+                            (chan, limit),
+                        ).fetchall()
+                    ]
+                archived_n = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM chat_messages WHERE channel = ? AND archived = 1",
+                        (chan,),
+                    ).fetchone()[0]
+                )
                 chans = [r[0] for r in conn.execute("SELECT DISTINCT channel FROM chat_messages ORDER BY channel ASC").fetchall()]
             rows.reverse()
-            self._send_json({"channel": chan, "channels": chans, "messages": rows})
+            self._send_json({"channel": chan, "channels": chans, "messages": rows, "archived_count": archived_n})
             return
 
         if path == "/api/hangar":
@@ -6945,6 +7077,126 @@ class MemportHandler(BaseHTTPRequestHandler):
                 sender_kind="system",
             )
             self._send_json({"ok": True, "channel": chan, "enabled": False, "ambient_mode": "off", "message": f"✋ Time Out! Ambient Room paused in #{chan}."})
+            return
+
+        # POST /api/chat/export — Export channel history cleanly to drafts/chat-archives/*.md
+        if path == "/api/chat/export":
+            chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
+            inc_arch = bool(body.get("include_archived", False))
+            res = export_chat_markdown(chan, include_archived=inc_arch)
+            self._send_json(res, 201)
+            return
+
+        # POST /api/chat/clear — Safely archive (export .md first!) & clear visible chat screen for a clean slate
+        if path == "/api/chat/clear":
+            chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
+            do_archive = bool(body.get("archive", True))
+            arch_res = export_chat_markdown(chan, include_archived=False) if do_archive else None
+            with _DB_LOCK, get_db() as conn:
+                cur = conn.execute(
+                    "UPDATE chat_messages SET archived = 1 WHERE channel = ? AND archived = 0",
+                    (chan,),
+                )
+                cleared_n = cur.rowcount
+                conn.commit()
+            _AMBIENT_ABORTED_CHANNELS.discard(chan)
+            save_ambient_config(chan, {"ambient_mode": "off", "consec_agent_turns": 0, "cooldown_until_ts": 0.0})
+            self._send_json({
+                "ok": True,
+                "channel": chan,
+                "cleared_count": cleared_n,
+                "archive_file": arch_res["rel_path"] if arch_res else "",
+            })
+            return
+
+        # POST /api/drafts/status — Move a draft across the Editorial Desk (draft -> editing -> reviewed -> final -> published -> archived)
+        if path == "/api/drafts/status":
+            rel_p = str(body.get("path") or body.get("rel_path") or "").strip()
+            st_val = str(body.get("status") or "draft").strip().lower()
+            notes_val = str(body.get("notes") or "")
+            if not rel_p:
+                self._send_json({"error": "path is required"}, 400)
+                return
+            try:
+                res = set_draft_editorial_status(rel_p, st_val, notes=notes_val)
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/comms/clear — Bulk-resolve stale open cues (globally or for a specific target bay/team)
+        if path == "/api/comms/clear":
+            target = str(body.get("target") or "").strip()
+            with _DB_LOCK, get_db() as conn:
+                if target:
+                    cur = conn.execute(
+                        "UPDATE comms SET status = 'resolved', updated_at = ? WHERE status = 'open' AND (to_agent = ? OR from_agent = ?)",
+                        (now, target, target),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE comms SET status = 'resolved', updated_at = ? WHERE status = 'open'",
+                        (now,),
+                    )
+                cleared_cues = cur.rowcount
+                conn.commit()
+            self._send_json({"ok": True, "cleared": cleared_cues, "target": target or "all"})
+            return
+
+        # POST /api/team/<team_id>/fresh-day — 1-click Morning Slate Reset (clear pending cues, stashed tasks, stale locks & optional chat archive!)
+        m_fday = re.match(r"^/api/team/([^/]+)/fresh-day$", path)
+        if m_fday:
+            tid = urllib.parse.unquote(m_fday.group(1))
+            clear_chat = bool(body.get("clear_chat", False))
+            cleared_cues = 0
+            cleared_tasks = 0
+            archive_file = ""
+            with _DB_LOCK, get_db() as conn:
+                trow = conn.execute("SELECT * FROM teams WHERE team_id = ?", (tid,)).fetchone()
+                if not trow:
+                    self._send_json({"error": f"Team '{tid}' not found"}, 404)
+                    return
+                member_ids = [r["bay_id"] for r in conn.execute("SELECT bay_id FROM bays WHERE team_id = ? AND is_tower = 0", (tid,)).fetchall()]
+                targets = member_ids + [f"team:{tid}"]
+                if targets:
+                    ph = ",".join("?" for _ in targets)
+                    cur_c = conn.execute(
+                        f"UPDATE comms SET status = 'resolved', updated_at = ? WHERE status = 'open' AND (to_agent IN ({ph}) OR from_agent IN ({ph}))",
+                        [now] + targets + targets,
+                    )
+                    cleared_cues = cur_c.rowcount
+                cur_tl = conn.execute(
+                    "UPDATE tasklists SET status = 'cancelled', updated_at = ? WHERE team_id = ? AND status IN ('stashed', 'paused')",
+                    (now, tid),
+                )
+                cleared_tasks = cur_tl.rowcount
+                conn.execute(
+                    "UPDATE tasklist_items SET status = 'cancelled', updated_at = ? WHERE tasklist_id IN (SELECT id FROM tasklists WHERE team_id = ? AND status = 'cancelled') AND status IN ('pending', 'stashed', 'waiting_gate')",
+                    (now, tid),
+                )
+                conn.execute(
+                    "UPDATE teams SET status = 'IDLE', locked_by = '', pending_bay_id = '', active_cycle_id = '', autopilot_done = 0, updated_at = ? WHERE team_id = ? AND status != 'RUNNING'",
+                    (now, tid),
+                )
+                conn.commit()
+            if clear_chat:
+                ar = export_chat_markdown(tid, include_archived=False)
+                archive_file = ar["rel_path"]
+                with _DB_LOCK, get_db() as conn:
+                    conn.execute("UPDATE chat_messages SET archived = 1 WHERE channel = ? AND archived = 0", (tid,))
+                    conn.commit()
+            _AMBIENT_ABORTED_CHANNELS.discard(tid)
+            save_ambient_config(tid, {"ambient_mode": "off", "consec_agent_turns": 0, "cooldown_until_ts": 0.0})
+            today_lbl = datetime.now().strftime("%Y-%m-%d")
+            post_chat_message(tid, "Flight Control", f"══ NEW TOPIC: Fresh Day ({today_lbl}) ══", sender_kind="system")
+            self._send_json({
+                "ok": True,
+                "team_id": tid,
+                "cleared_cues": cleared_cues,
+                "cleared_tasks": cleared_tasks,
+                "archive_file": archive_file,
+                "message": f"🌅 Fresh Day ready for {tid}: cleared {cleared_cues} cue(s), {cleared_tasks} pending task(s)" + (f", archived chat → {archive_file}" if archive_file else ""),
+            })
             return
 
         # POST /api/chat/new-topic — Drop a clean topic-cutoff divider into #channel so stale threads never bleed into fresh meetings!
@@ -8436,7 +8688,7 @@ def main() -> int:
     threading.Thread(target=_tasklist_runner_loop, args=(args.ollama_url,), daemon=True, name="tasklist-runner").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.9.5 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"Proto-Memport v0.9.6 ATC listening on http://{args.host}:{args.port}", flush=True)
     print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
