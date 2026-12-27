@@ -3538,6 +3538,12 @@
         }
         const savedNoteVal = state.baySteerDrafts[bid] || '';
         el.querySelector('.fp-body').innerHTML = `
+          <div class="form-row" style="align-items:center;gap:5px;margin-bottom:4px">
+            <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">name:</span>
+            <input type="text" data-fp-label="${esc(bid)}" class="grow" value="${esc(b.label)}" placeholder="Agent display name / byline (e.g., Axton — Industry Analyst)" style="font-size:11px;padding:3px 6px" title="Rename this agent's display name &amp; byline (updates Bay Card, Chat Room, Bay Pad, and system prompt identity!)" />
+            <input type="text" data-fp-role="${esc(bid)}" value="${esc(b.role)}" placeholder="role" style="width:82px;font-family:var(--mono);font-size:10.5px;padding:3px 6px" title="Role / job title tag (e.g., researcher, analyst, journalist)" />
+            <button class="btn-xs btn-primary" data-fp-savename="${esc(bid)}" title="Save display name &amp; role">Save</button>
+          </div>
           <div class="form-row" style="align-items:center;gap:6px">
             <span style="font-size:10.5px;color:var(--muted);font-family:var(--mono)">cart:</span>
             <select data-fp-cart="${esc(bid)}" class="grow" style="font-family:var(--mono);font-size:11px" title="Hot-swap which Membot cartridge this bay reads &amp; imprints to">
@@ -3602,6 +3608,18 @@
         `;
 
         el.querySelector('[data-redock]').onclick = () => dockFloatingPalette(bid);
+        const inpLbl = el.querySelector('[data-fp-label]');
+        const inpRole = el.querySelector('[data-fp-role]');
+        const btnSaveName = el.querySelector('[data-fp-savename]');
+        const saveNameNow = () => {
+          const nextLbl = (inpLbl?.value || '').trim();
+          const nextRole = (inpRole?.value || '').trim();
+          if (!nextLbl) return toast('Enter a display name first');
+          updateBayConfig(bid, { label: nextLbl, ...(nextRole ? { role: nextRole } : {}) });
+        };
+        if (btnSaveName) btnSaveName.onclick = saveNameNow;
+        if (inpLbl) inpLbl.onkeydown = (e) => { if (e.key === 'Enter') saveNameNow(); };
+        if (inpRole) inpRole.onkeydown = (e) => { if (e.key === 'Enter') saveNameNow(); };
         const selC = el.querySelector('[data-fp-cart]');
         if (selC) selC.onchange = () => updateBayConfig(bid, { cart_id: selC.value });
         const selM = el.querySelector('[data-fp-model]');
