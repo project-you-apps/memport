@@ -1201,24 +1201,38 @@
     .chat-pill.pill-warn { border-color: rgba(251,191,36,.4); }
     .chat-pill.pill-warn .pill-check { color: var(--amber); }
 
-    /* v0.9.5 CC-14: Tactile Bay Pad Hardware Deck (MX Console / Stream Deck inspired) */
+    /* v0.9.5+ Expandable Memport Flight Deck Bay Pad (resizable grid + size-matched animal portraits) */
     .baypad-shell {
-      width: min(460px, 94vw);
+      position: relative;
+      width: 470px;
+      height: 560px;
+      min-width: 280px;
+      min-height: 330px;
+      max-width: 94vw;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
       background: linear-gradient(160deg, #1b2436 0%, #0f172a 100%);
       border: 2px solid rgba(148,163,184,.28);
-      border-radius: 26px;
-      padding: 18px 18px 16px;
+      border-radius: 24px;
+      padding: 16px 16px 14px;
       box-shadow: 0 28px 70px rgba(0,0,0,.72), inset 0 1px 0 rgba(255,255,255,.12);
+      overflow: hidden;
     }
     .baypad-grid {
+      flex: 1;
+      min-height: 0;
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 11px;
-      margin: 12px 0;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-auto-rows: minmax(0, 1fr);
+      gap: 10px;
+      margin: 10px 0;
+      align-content: stretch;
     }
     .bp-key {
       position: relative;
-      aspect-ratio: 1 / 1;
+      min-height: 0;
+      min-width: 0;
       border-radius: 16px;
       background: linear-gradient(180deg, #111827 0%, #070b14 100%);
       border: 2px solid rgba(148,163,184,.22);
@@ -1232,6 +1246,73 @@
       transition: transform .1s ease, border-color .15s ease, box-shadow .15s ease;
       overflow: hidden;
       text-align: center;
+    }
+    .bp-portrait {
+      width: 48px;
+      height: 48px;
+      border-radius: 15px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      border: 1.5px solid rgba(148,163,184,.35);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,.18);
+      flex-shrink: 0;
+    }
+    .bp-portrait-emoji {
+      font-size: 28px;
+      line-height: 1;
+      user-select: none;
+      display: inline-block;
+    }
+    .bp-tier-pill {
+      position: absolute;
+      bottom: -4px;
+      right: -5px;
+      font-family: var(--mono);
+      font-size: 8px;
+      font-weight: 800;
+      padding: 1px 4px;
+      border-radius: 99px;
+      background: #0f172a;
+      border: 1px solid rgba(148,163,184,.45);
+      color: #cbd5e1;
+      letter-spacing: .02em;
+    }
+    .bp-compact-dock {
+      display: none;
+      gap: 6px;
+      align-items: center;
+      justify-content: space-between;
+      margin: 0 0 6px;
+      padding: 5px 8px;
+      border-radius: 10px;
+      background: rgba(10,16,28,.85);
+      border: 1px solid rgba(148,163,184,.2);
+      font-size: 10.5px;
+    }
+    .bp-compact-dock.visible { display: flex; }
+    .bp-resize-grip {
+      position: absolute;
+      right: 5px;
+      bottom: 5px;
+      width: 24px;
+      height: 24px;
+      cursor: nwse-resize;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #94a3b8;
+      opacity: .72;
+      border-radius: 8px;
+      user-select: none;
+      touch-action: none;
+      transition: opacity .15s, color .15s, background .15s;
+    }
+    .bp-resize-grip:hover {
+      opacity: 1;
+      color: var(--cyan);
+      background: rgba(56,189,248,.14);
     }
     .bp-key:hover {
       transform: translateY(-1px);
@@ -1707,21 +1788,29 @@
   <!-- CONTAINER FOR DETACHED FLOATING BAY PALETTES -->
   <div id="floatingLayer"></div>
 
-  <!-- MODAL: v0.9.5 CC-14 TACTILE BAY PAD HARDWARE DECK -->
+  <!-- MODAL: EXPANDABLE MEMPORT FLIGHT DECK BAY PAD (DRAG TO RESIZE + ANIMAL PORTRAITS) -->
   <div id="bayPadBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
-    <div class="baypad-shell">
-      <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+    <div id="bayPadShell" class="baypad-shell">
+      <div style="display:flex;align-items:center;gap:7px;margin-bottom:6px;flex-wrap:wrap">
         <span class="brand-dot"></span>
-        <b style="font-size:12.5px;letter-spacing:.06em;color:#e2e8f0">MEMPORT · TACTILE BAY PAD</b>
+        <b style="font-size:12.5px;letter-spacing:.06em;color:#e2e8f0">MEMPORT · FLIGHT BAY PAD</b>
+        <span id="bpGridLbl" class="tag" style="font-size:10px;color:#cbd5e1" title="Drag bottom-right corner to grow or shrink the grid">3×3</span>
         <span id="bpStatusTag" class="tag" style="margin-left:auto;font-size:10px;color:var(--cyan)">LIVE</span>
         <button id="bayPadCloseBtn" class="btn-xs">✕</button>
       </div>
       <div id="bayPadFilterRow" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-bottom:4px"></div>
       <div id="bayPadGrid" class="baypad-grid"></div>
-      <div class="bp-rocker">
+      <div id="bpCompactDock" class="bp-compact-dock"></div>
+      <div class="bp-rocker" style="padding-right:22px">
         <button id="bpPrevBtn" class="bp-rocker-btn" title="Previous page">‹</button>
         <span id="bpPageLbl" style="font-family:var(--mono);font-size:10.5px;color:var(--muted);min-width:68px;text-align:center">1 / 1</span>
         <button id="bpNextBtn" class="bp-rocker-btn" title="Next page">›</button>
+        <span style="font-size:9.5px;color:var(--muted);margin-left:6px;white-space:nowrap">⤡ Drag corner to add/remove tiles</span>
+      </div>
+      <div id="bpResizeGrip" class="bp-resize-grip" title="Drag to grow or shrink the Bay Pad (automatically pulls in more agent tiles!)">
+        <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+          <path d="M5 13L13 5M9 13L13 9M1 13L13 1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
       </div>
     </div>
   </div>
@@ -5248,35 +5337,106 @@
     try { if (localStorage.getItem('memport_view_mode') === 'desk') applyViewMode(true); } catch (_) {}
     $('viewModeBtn').onclick = () => applyViewMode(!document.body.classList.contains('desk-view'));
 
-    // v0.9.5 CC-14: Tactile Bay Pad Hardware Deck (Logitech MX Console / Stream Deck inspired)
+    // Expandable Memport Flight Bay Pad (drag-to-resize grid + size/memory-matched animal portraits)
     let bayPadPage = 0;
     let bayPadTeamFilter = 'all';
+    const BAYPAD_SIZE_KEY = 'memport_baypad_size_v1';
 
-    function bayGlyphSvg(role, bayId) {
-      const palette = {
-        researcher: ['#38bdf8', '#0284c7', 'diamond'],
-        analyst: ['#a78bfa', '#6d28d9', 'pill'],
-        journalist: ['#34d399', '#059669', 'triangle'],
-        generalist: ['#fbbf24', '#d97706', 'pentagon'],
-      };
-      const [c1, c2, shape] = palette[(role || '').toLowerCase()] || (
-        (bayId || '').includes('phys') ? ['#f87171', '#b91c1c', 'triangle']
-        : (bayId || '').includes('math') ? ['#60a5fa', '#2563eb', 'diamond']
-        : (bayId || '').includes('music') ? ['#f472b6', '#be185d', 'circle']
-        : ['#fb923c', '#c2410c', 'pentagon']
-      );
-      const gid = `g_${(bayId || 'x').replace(/[^a-z0-9]/gi, '')}`;
-      let body = `<rect x="8" y="10" width="28" height="22" rx="11" fill="url(#${gid})"/>`;
-      if (shape === 'diamond') body = `<polygon points="22,4 38,21 22,38 6,21" fill="url(#${gid})"/>`;
-      else if (shape === 'triangle') body = `<path d="M22 5 L38 35 Q39 37 36 37 L8 37 Q5 37 6 35 Z" fill="url(#${gid})"/>`;
-      else if (shape === 'pentagon') body = `<polygon points="22,4 38,16 32,36 12,36 6,16" fill="url(#${gid})"/>`;
-      else if (shape === 'circle') body = `<circle cx="22" cy="21" r="15" fill="url(#${gid})"/>`;
-      return `<svg width="40" height="38" viewBox="0 0 44 42" style="filter:drop-shadow(0 0 8px ${c1}55)">
-        <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${c1}"/><stop offset="100%" stop-color="${c2}"/></linearGradient></defs>
-        ${body}
-        <rect x="16" y="17" width="3.6" height="6.5" rx="1.8" fill="#ffffff"/>
-        <rect x="24.4" y="17" width="3.6" height="6.5" rx="1.8" fill="#ffffff"/>
-      </svg>`;
+    const ANIMAL_COLOR_VARIANTS = [
+      { name: 'Natural',  hue: 0,   ring: '#38bdf8', bg: 'rgba(56,189,248,.16)',  glow: 'rgba(56,189,248,.35)' },
+      { name: 'Amber',    hue: 155, ring: '#fbbf24', bg: 'rgba(251,191,36,.18)',  glow: 'rgba(251,191,36,.36)' },
+      { name: 'Emerald',  hue: 95,  ring: '#34d399', bg: 'rgba(52,211,153,.18)',  glow: 'rgba(52,211,153,.36)' },
+      { name: 'Violet',   hue: 245, ring: '#c084fc', bg: 'rgba(192,132,252,.18)', glow: 'rgba(192,132,252,.36)' },
+      { name: 'Rose',     hue: 305, ring: '#fb7185', bg: 'rgba(251,113,133,.18)', glow: 'rgba(251,113,133,.36)' },
+      { name: 'Cyan',     hue: 45,  ring: '#22d3ee', bg: 'rgba(34,211,238,.18)',  glow: 'rgba(34,211,238,.36)' },
+    ];
+
+    function parseModelScaleB(modelStr) {
+      const s = String(modelStr || '').toLowerCase();
+      if (s.startsWith('external/')) return 100;
+      const m = s.match(/(\d+(?:\.\d+)?)\s*b\b/);
+      if (m) return parseFloat(m[1]);
+      if (s.includes('gemma4')) return 31;
+      if (s.includes('qwen3.6')) return 27;
+      if (s.includes('mistral-small')) return 24;
+      return 12;
+    }
+
+    function getCartMemoryCount(cartId) {
+      const carts = state.data?.carts || [];
+      const found = carts.find(c => c.cart_id === cartId || c.name === cartId);
+      return Number(found?.count ?? found?.n_patterns ?? found?.entries ?? 0);
+    }
+
+    function pickBayAnimalSpec(b) {
+      const bid = String(b.bay_id || '').toLowerCase();
+      const role = String(b.role || '').toLowerCase();
+      const fuel = String(b.fuel_preset || 'standard').toLowerCase();
+      const scaleB = parseModelScaleB(b.model);
+      const memN = getCartMemoryCount(b.cart_id);
+
+      // Tier 1: Heavyweight / Deep Memory (large 70B+ models, deep memory carts, or PI/heavy engines)
+      if (b.is_tower || bid.includes('pi') || role.includes('principal') || role.includes('lead')) {
+        return { emoji: '🐋', species: 'Whale', tier: 'XL', reason: `Deep Synthesizer (${scaleB}B · ${memN} mem)` };
+      }
+      if (scaleB >= 60 || memN >= 35 || fuel === 'deep' || fuel === 'paper') {
+        return { emoji: '🐘', species: 'Elephant', tier: 'XL', reason: `Heavy Memory Engine (${scaleB}B · ${memN} mem)` };
+      }
+      if (scaleB >= 26) {
+        return { emoji: '🐻', species: 'Bear', tier: 'L', reason: `Heavy Local Engine (${scaleB}B · ${memN} mem)` };
+      }
+
+      // Tier 3: Nimble / Lightweight (small <=9B models, brief fuel, quick utility scouts)
+      if (scaleB <= 9 || fuel === 'brief' || bid.includes('weather') || bid.includes('check')) {
+        if (bid.includes('weather') || bid.includes('scout') || scaleB <= 9) {
+          return { emoji: '🐦', species: 'Bird', tier: 'S', reason: `Nimble Scout (${scaleB}B · ${memN} mem)` };
+        }
+        return { emoji: '🐿️', species: 'Squirrel', tier: 'S', reason: `Fast Utility (${scaleB}B · ${memN} mem)` };
+      }
+
+      // Tier 2: Midweight Specialists (12B–24B) matched by craft
+      if (role.includes('research') || bid.includes('research')) {
+        return { emoji: '🦊', species: 'Fox', tier: 'M', reason: `Sharp Researcher (${scaleB}B · ${memN} mem)` };
+      }
+      if (role.includes('journal') || role.includes('writer') || bid.includes('journal')) {
+        return { emoji: '🐙', species: 'Octopus', tier: 'M', reason: `Multi-Tool Writer (${scaleB}B · ${memN} mem)` };
+      }
+      if (role.includes('analyst') || bid.includes('math') || bid.includes('analyst')) {
+        return { emoji: '🦉', species: 'Owl', tier: 'M', reason: `Pattern Analyst (${scaleB}B · ${memN} mem)` };
+      }
+      if (bid.includes('phys')) {
+        return { emoji: '🦅', species: 'Eagle', tier: 'M', reason: `High-Altitude Thinker (${scaleB}B · ${memN} mem)` };
+      }
+      if (bid.includes('music') || bid.includes('ling')) {
+        return { emoji: '🐬', species: 'Dolphin', tier: 'M', reason: `Harmony & Language (${scaleB}B · ${memN} mem)` };
+      }
+      return { emoji: '🐺', species: 'Wolf', tier: 'M', reason: `Midweight Specialist (${scaleB}B · ${memN} mem)` };
+    }
+
+    function buildBayAnimalMap(allBays) {
+      const seenByEmoji = {};
+      const map = {};
+      for (const b of allBays) {
+        const spec = pickBayAnimalSpec(b);
+        const idx = seenByEmoji[spec.emoji] || 0;
+        seenByEmoji[spec.emoji] = idx + 1;
+        const variant = ANIMAL_COLOR_VARIANTS[idx % ANIMAL_COLOR_VARIANTS.length];
+        map[b.bay_id] = { ...spec, variant, dupIndex: idx };
+      }
+      return map;
+    }
+
+    function renderBayAnimalPortrait(info) {
+      const v = info.variant || ANIMAL_COLOR_VARIANTS[0];
+      const emojiFilter = info.dupIndex > 0
+        ? `hue-rotate(${v.hue}deg) saturate(1.35) drop-shadow(0 0 6px ${v.glow})`
+        : `drop-shadow(0 0 6px ${v.glow})`;
+      const colorBadge = info.dupIndex > 0 ? ` · ${v.name}` : '';
+      return `
+        <div class="bp-portrait" style="background:${v.bg};border-color:${v.ring};box-shadow:0 0 12px ${v.glow}, inset 0 1px 0 rgba(255,255,255,.18)" title="${esc(info.emoji)} ${esc(info.species)}${esc(colorBadge)} — ${esc(info.reason)}">
+          <span class="bp-portrait-emoji" style="filter:${emojiFilter}">${info.emoji}</span>
+          <span class="bp-tier-pill" style="border-color:${v.ring};color:${v.ring}">${esc(info.tier)}</span>
+        </div>`;
     }
 
     function shortAge(iso) {
@@ -5290,6 +5450,33 @@
       return `${Math.floor(h / 24)}d`;
     }
 
+    function calcBayPadGridDims() {
+      const shell = $('bayPadShell');
+      const rect = shell ? shell.getBoundingClientRect() : { width: 470, height: 560 };
+      const innerW = Math.max(220, (rect.width || 470) - 36);
+      const innerH = Math.max(200, (rect.height || 560) - 148);
+      const cols = Math.max(2, Math.min(6, Math.floor((innerW + 10) / 132)));
+      const rows = Math.max(2, Math.min(5, Math.floor((innerH + 10) / 128)));
+      const totalSlots = cols * rows;
+      // When expanded (>= 6 slots), keep 3 live telemetry/emergency keys inside the grid;
+      // when shrunk compact (e.g. 2x2), move controls to the slim footer dock so all 4 tiles stay agents!
+      const inlineControls = totalSlots >= 6;
+      const baySlots = inlineControls ? Math.max(3, totalSlots - 3) : totalSlots;
+      return { cols, rows, totalSlots, inlineControls, baySlots };
+    }
+
+    function restoreBayPadSize() {
+      const shell = $('bayPadShell');
+      if (!shell) return;
+      try {
+        const saved = JSON.parse(localStorage.getItem(BAYPAD_SIZE_KEY) || 'null');
+        if (saved && saved.w >= 280 && saved.h >= 330) {
+          shell.style.width = `${Math.min(Math.round(window.innerWidth * 0.94), saved.w)}px`;
+          shell.style.height = `${Math.min(Math.round(window.innerHeight * 0.90), saved.h)}px`;
+        }
+      } catch (_) {}
+    }
+
     function renderBayPad() {
       const bays = (state.data?.bays || []).filter(b => b.is_local_pilot || b.team_id);
       const teams = (state.data?.teams || []).filter(t => !t.parked);
@@ -5299,6 +5486,10 @@
       const flyingN = bays.filter(b => b.is_flying || b.status === 'IN_FLIGHT').length;
       const activeTl = (state.data?.tasklists || []).filter(t => t.status === 'active').length;
 
+      const dims = calcBayPadGridDims();
+      const animalMap = buildBayAnimalMap(bays);
+
+      $('bpGridLbl').textContent = `${dims.cols}×${dims.rows} · ${dims.baySlots} bays`;
       $('bpStatusTag').textContent = `${flyingN} flying · ${gpuBusy ? 'GPU BUSY' : 'GPU IDLE'}${activeTl ? ` · ${activeTl} TL` : ''}`;
       $('bayPadFilterRow').innerHTML =
         `<button class="btn-xs ${bayPadTeamFilter === 'all' ? 'btn-primary' : ''}" data-bp-filt="all">All (${bays.length})</button>` +
@@ -5308,8 +5499,7 @@
       });
 
       const filtered = bayPadTeamFilter === 'all' ? bays : bays.filter(b => b.team_id === bayPadTeamFilter);
-      // 6 bay keys per page + fixed 3-key telemetry & emergency bottom row = crisp 3×3 hardware deck!
-      const perPage = 6;
+      const perPage = dims.baySlots;
       const totalPages = Math.max(1, Math.ceil(filtered.length / perPage));
       if (bayPadPage >= totalPages) bayPadPage = totalPages - 1;
       if (bayPadPage < 0) bayPadPage = 0;
@@ -5320,10 +5510,12 @@
         const st = b.is_flying ? 'IN_FLIGHT' : (b.status || 'READY');
         const barTxt = st === 'IN_FLIGHT' ? '• • •' : (st === 'HOLDING' ? '🚦 GATE' : (st === 'ERROR' ? '🚑 ERR' : shortAge(b.updated_at)));
         const shortM = (b.model || '').replace(/^cf\/@cf\/[^/]+\//, '☁ ').slice(0, 14);
+        const ani = animalMap[b.bay_id] || { emoji: '🐾', species: 'Agent', tier: 'M', reason: '', variant: ANIMAL_COLOR_VARIANTS[0], dupIndex: 0 };
+        const colorLbl = ani.dupIndex > 0 ? ` (${ani.variant.name})` : '';
         return `
-          <div class="bp-key st-${esc(st)}" data-bp-open="${esc(b.bay_id)}" title="${esc(b.label)} (${esc(b.model)}) · ${esc(b.ticker || 'Idle')}">
+          <div class="bp-key st-${esc(st)}" data-bp-open="${esc(b.bay_id)}" title="${esc(ani.emoji)} ${esc(ani.species)}${esc(colorLbl)} · ${esc(ani.reason)} | ${esc(b.label)} (${esc(b.model)}) · ${esc(b.ticker || 'Idle')}">
             ${b.is_local_pilot && st !== 'IN_FLIGHT' ? `<button class="bp-launch-mini" data-bp-fly="${esc(b.bay_id)}" title="Quick Take Off">▸</button>` : ''}
-            ${bayGlyphSvg(b.role, b.bay_id)}
+            ${renderBayAnimalPortrait(ani)}
             <div style="width:100%">
               <div class="bp-name">${esc(b.label)}</div>
               <div class="bp-sub">${esc(shortM)}</div>
@@ -5331,8 +5523,8 @@
             <div class="bp-bar">${esc(barTxt)}</div>
           </div>`;
       });
-      while (bayTiles.length < 6) {
-        bayTiles.push(`<div class="bp-key" style="opacity:.25;cursor:default;border-style:dashed"><div class="bp-sub">Empty Key</div></div>`);
+      while (bayTiles.length < perPage) {
+        bayTiles.push(`<div class="bp-key" style="opacity:.22;cursor:default;border-style:dashed;justify-content:center"><div class="bp-sub">Open Slot</div></div>`);
       }
 
       const cfPct = Number(cf.pct || 0);
@@ -5347,19 +5539,35 @@
           <div class="bp-sub">reset 00:00 UTC</div>
         </div>`,
         `<div class="bp-key" id="bpHtpKey" style="border-color:rgba(248,113,113,.55);background:linear-gradient(180deg,#2a1218 0%,#14090d 100%)" title="Trigger 🚨 Hold the Presses! on ${esc(htpTeam)} (stashes active work &amp; pivots crew)">
-          <div style="font-size:26px;line-height:1">🚨</div>
+          <div style="font-size:24px;line-height:1">🚨</div>
           <div class="bp-name" style="color:#fecaca">Hold Presses</div>
           <div class="bp-bar" style="background:rgba(248,113,113,.24);color:#fecaca">${esc(htpTeam)}</div>
         </div>`,
         `<div class="bp-key ${holdOn ? 'st-ERROR' : ''}" id="bpHoldKey" style="${holdOn ? 'background:linear-gradient(180deg,#3b1117 0%,#1b090c 100%)' : ''}" title="Master ATC Emergency Brake (halts all relays, schedules &amp; auto-claim)">
-          <div style="font-size:24px;line-height:1">${holdOn ? '⛔' : '⏸'}</div>
+          <div style="font-size:22px;line-height:1">${holdOn ? '⛔' : '⏸'}</div>
           <div class="bp-name">${holdOn ? 'HOLDING ALL' : 'HOLD ALL'}</div>
           <div class="bp-bar">${holdOn ? 'TAP RESUME' : 'STANDBY'}</div>
         </div>`,
       ];
 
       const grid = $('bayPadGrid');
-      grid.innerHTML = bayTiles.join('') + bottomTiles.join('');
+      grid.style.gridTemplateColumns = `repeat(${dims.cols}, minmax(0, 1fr))`;
+      grid.style.gridTemplateRows = `repeat(${dims.rows}, minmax(0, 1fr))`;
+      const dock = $('bpCompactDock');
+      if (dims.inlineControls) {
+        grid.innerHTML = bayTiles.join('') + bottomTiles.join('');
+        dock.classList.remove('visible');
+        dock.innerHTML = '';
+      } else {
+        grid.innerHTML = bayTiles.join('');
+        dock.classList.add('visible');
+        dock.innerHTML = `
+          <button class="btn-xs" id="bpCfKey" style="color:${cfCol}">☁ ${Math.round(cfPct)}%</button>
+          <button class="btn-xs" id="bpHtpKey" style="border-color:rgba(248,113,113,.55);color:#fecaca">🚨 HTP</button>
+          <button class="btn-xs ${holdOn ? 'btn-stop' : ''}" id="bpHoldKey">${holdOn ? '⛔ HOLD' : '⏸ HOLD'}</button>
+        `;
+      }
+
       grid.querySelectorAll('[data-bp-open]').forEach(k => {
         k.onclick = (e) => {
           if (e.target.closest('[data-bp-fly]')) return;
@@ -5375,12 +5583,62 @@
           takeoffBay(btn.dataset.bpFly);
         };
       });
-      $('bpCfKey').onclick = () => { $('bayPadBackdrop').classList.remove('open'); openCloudflareModal(); };
-      $('bpHtpKey').onclick = () => { $('bayPadBackdrop').classList.remove('open'); triggerHoldThePressesUi(htpTeam); };
-      $('bpHoldKey').onclick = () => toggleHoldAll();
+      const cfKey = $('bpCfKey');
+      if (cfKey) cfKey.onclick = () => { $('bayPadBackdrop').classList.remove('open'); openCloudflareModal(); };
+      const htpKey = $('bpHtpKey');
+      if (htpKey) htpKey.onclick = () => { $('bayPadBackdrop').classList.remove('open'); triggerHoldThePressesUi(htpTeam); };
+      const holdKey = $('bpHoldKey');
+      if (holdKey) holdKey.onclick = () => toggleHoldAll();
     }
 
-    $('bayPadBtn').onclick = () => { $('bayPadBackdrop').classList.add('open'); renderBayPad(); };
+    // Smooth corner drag-to-resize for Expandable Flight Bay Pad (live grid reflow!)
+    (() => {
+      const grip = $('bpResizeGrip');
+      const shell = $('bayPadShell');
+      if (!grip || !shell) return;
+      let dragging = false;
+      let startX = 0, startY = 0, startW = 0, startH = 0;
+      let lastDimsKey = '';
+      grip.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        const r = shell.getBoundingClientRect();
+        startW = r.width;
+        startH = r.height;
+        lastDimsKey = '';
+        grip.setPointerCapture(e.pointerId);
+      });
+      grip.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        // Centered modal grows symmetrically or smoothly with 1.5x feel so dragging feels responsive
+        const maxW = Math.round(window.innerWidth * 0.94);
+        const maxH = Math.round(window.innerHeight * 0.90);
+        const nextW = Math.max(280, Math.min(maxW, Math.round(startW + (e.clientX - startX) * 1.4)));
+        const nextH = Math.max(330, Math.min(maxH, Math.round(startH + (e.clientY - startY) * 1.4)));
+        shell.style.width = `${nextW}px`;
+        shell.style.height = `${nextH}px`;
+        const d = calcBayPadGridDims();
+        const key = `${d.cols}x${d.rows}`;
+        if (key !== lastDimsKey) {
+          lastDimsKey = key;
+          renderBayPad();
+        }
+      });
+      const stopDrag = () => {
+        if (!dragging) return;
+        dragging = false;
+        const r = shell.getBoundingClientRect();
+        try { localStorage.setItem(BAYPAD_SIZE_KEY, JSON.stringify({ w: Math.round(r.width), h: Math.round(r.height) })); } catch (_) {}
+        renderBayPad();
+      };
+      grip.addEventListener('pointerup', stopDrag);
+      grip.addEventListener('pointercancel', stopDrag);
+    })();
+
+    $('bayPadBtn').onclick = () => { $('bayPadBackdrop').classList.add('open'); restoreBayPadSize(); renderBayPad(); };
     $('bayPadCloseBtn').onclick = () => $('bayPadBackdrop').classList.remove('open');
     $('bayPadBackdrop').onclick = (e) => { if (e.target === $('bayPadBackdrop')) $('bayPadBackdrop').classList.remove('open'); };
     $('bpPrevBtn').onclick = () => { bayPadPage = Math.max(0, bayPadPage - 1); renderBayPad(); };
