@@ -2080,6 +2080,7 @@
 
     function fuelLabel(fp, tok) {
       if (fp === 'brief') return `Brief ${tok}`;
+      if (fp === 'deep') return `Deep ${Math.round(tok / 100) / 10}k`;
       if (fp === 'feature') return `Feature ${Math.round(tok / 100) / 10}k`;
       if (fp === 'standard') return `Std ${Math.round(tok / 100) / 10}k`;
       return `${tok} tok`;
@@ -2090,8 +2091,36 @@
         ['brief', 'Brief (640 tok)'],
         ['standard', 'Standard (1.5k tok)'],
         ['feature', 'Feature (3k tok)'],
+        ['deep', 'Deep (4k tok)'],
       ];
       return opts.map(([k, lbl]) => `<option value="${k}" ${k === selectedPreset ? 'selected' : ''}>${lbl}</option>`).join('');
+    }
+
+    // Subtle Pre-Flight Fuel Advisory: only triggers when a brief asks for long-form output while a writer/target bay is under-fueled
+    async function maybeRefuelBeforeLongBrief(targetBays, briefText) {
+      const txt = String(briefText || '').trim();
+      if (!txt) return;
+      const isLongForm = /\b(?:1[,.]?\d{3}|[2-9][,.]?\d{3})\s*words?\b|\b(?:long[- ]form|feature article|deep dive|working paper|in-depth|comprehensive report|full essay|flagship)\b/i.test(txt);
+      if (!isLongForm) return;
+      const underFueled = (targetBays || []).filter(b => b && b.is_local_pilot && (b.fuel_preset === 'brief' || b.fuel_preset === 'standard'));
+      if (!underFueled.length) return;
+      const names = underFueled.map(b => `${b.label} (${fuelLabel(b.fuel_preset, b.num_predict)})`).join(', ');
+      if (confirm(`⛽ Fuel Check Before Takeoff:\n\nThis brief asks for long-form output, and ${names} may hit a token ceiling mid-flight.\n\nClick OK to bump fuel to Feature (3k tok) before launching, or Cancel to keep current fuel and launch anyway.`)) {
+        for (const b of underFueled) {
+          await updateBayConfig(b.bay_id, { fuel_preset: 'feature' });
+        }
+        toast(`⛽ Fueled up ${underFueled.length} bay(s) → Feature (3k tok)!`);
+      }
+    }
+
+    async function refuelRetryBay(bayId) {
+      const res = await api(`/api/bay/${encodeURIComponent(bayId)}/refuel-retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      toast(res.message || res.error || `Refueled ${bayId}`);
+      await refreshState();
     }
 
     async function toggleHoldAll() {
@@ -2121,6 +2150,8 @@
       }
       const inp = document.querySelector(`input[data-tbrief="${CSS.escape(teamId)}"]`);
       const brief = (inp ? inp.value : (state.teamBriefs[teamId] || '')).trim();
+      const teamWriters = (state.data?.bays || []).filter(b => b.team_id === teamId && (b.role === 'journalist' || (b.tools || []).includes('draft_export') || b.bay_id === 'poly-pi'));
+      await maybeRefuelBeforeLongBrief(teamWriters.length ? teamWriters : (state.data?.bays || []).filter(b => b.team_id === teamId), brief);
       const principal = ($('chatHandle')?.value || 'Managing Editor').trim();
       toast(`Launching team ${teamId}…`);
       const res = await api(`/api/team/${encodeURIComponent(teamId)}/launch`, {
@@ -3891,6 +3922,7 @@
             ${b.aircraft ? `<span class="ac-badge" title="Pilot Aircraft Class: ${esc(b.aircraft.name)}">${esc(b.aircraft.icon)} ${esc(b.aircraft.badge)}</span>` : ''}
             <span class="model-badge" title="Active pilot model (change in floating palette ❐)">${esc(b.model)}</span>
             <span class="fuel-pill" title="Output token cap (change in floating palette ❐)">${esc(fuelLabel(b.fuel_preset, b.num_predict))}</span>
+            ${b.fuel_capped ? `<span class="tag" style="color:var(--amber);border-color:rgba(251,191,36,.55)" title="Last flight hit its ${b.fuel_capped.num_predict}-token ceiling — click ⛽ Refuel &amp; Retry below!">⛽ LOW FUEL</span>` : ''}
             ${(b.aperture && b.aperture !== 'balanced') ? `<span class="tag" style="color:#c4b5fd" title="Membot Memory Aperture (change in floating palette ❐)">${b.aperture === 'laser' ? '🎯 Laser' : '🔭 Deep'}</span>` : ''}
             <span class="tag" title="Authorized tools (toggle in floating palette ❐): ${esc((b.tools || []).join(', '))}">🔧 ${(b.tools || []).length}</span>
             <span title="Membot cartridge &amp; stored passage count"><b>${esc(b.cart_id)}</b> (${b.n_patterns})</span>
@@ -3907,6 +3939,9 @@
                   ? `<button class="btn-xs btn-elaborate" data-takeoff="${esc(b.bay_id)}" title="Retry failed flight with preserved cues">↻ Retry Flight</button>`
                   : `<button class="btn-xs btn-takeoff" data-takeoff="${esc(b.bay_id)}" ${b.is_flying ? 'disabled' : ''} title="Launch this pilot bay immediately">▸ Take Off</button>`)
               : `<span class="tag">external</span>`}
+            ${b.is_local_pilot && b.fuel_capped && !b.is_flying
+              ? `<button class="btn-xs btn-elaborate" data-refuel-retry="${esc(b.bay_id)}" style="border-color:rgba(251,191,36,.65);color:#fde68a" title="Bump fuel to ${esc(b.fuel_capped.next_preset)} (${b.fuel_capped.next_tokens} tok) and relaunch last mission">⛽ Refuel &amp; Retry</button>`
+              : ''}
             <button class="btn-xs gate-btn ${b.hold_gate ? 'armed' : ''}" data-togglegate="${esc(b.bay_id)}" data-gateval="${b.hold_gate ? '1' : '0'}" title="Hold at Gate: pause team AUTO relay right before this bay launches">${b.hold_gate ? '🚦 Held' : '🚦 Gate'}</button>
             <button class="btn-xs btn-encourage" data-steer="encourage" data-target="${esc(b.bay_id)}" title="Encourage: steer this agent deeper along its current trajectory">[Enc]</button>
             <button class="btn-xs btn-elaborate" data-steer="elaborate" data-target="${esc(b.bay_id)}" title="Elaborate: broaden scope sideways into adjacent angles">[Elab]</button>
@@ -4082,6 +4117,9 @@
       });
       document.querySelectorAll('button[data-takeoff]').forEach(btn => {
         btn.onclick = (e) => { e.stopPropagation(); takeoffBay(btn.dataset.takeoff); };
+      });
+      document.querySelectorAll('button[data-refuel-retry]').forEach(btn => {
+        btn.onclick = (e) => { e.stopPropagation(); refuelRetryBay(btn.dataset.refuelRetry); };
       });
       document.querySelectorAll('button[data-togglegate]').forEach(btn => {
         btn.onclick = (e) => {

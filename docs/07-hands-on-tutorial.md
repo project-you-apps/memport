@@ -216,6 +216,20 @@ Want `70B` / `120B` / `Gemma-4-26B` scouts flying in **true parallel** alongside
 
 ---
 
+## Mission 11 · Editorial Desk, In-App / Notepad++ Editing, Spotlight Tour & Expandable Bay Pad (3 Min)
+
+1. **Try the 10-Step Video-Game Spotlight Walkthrough (`🎓 Tour`):**
+   - Click **`🎓 Tour`** in the top bar anytime to step through an interactive spotlight tour highlighting the Controller's Chair, Team Decks, `🎛 Bay Pad`, Chat Room, Tasklists, Editorial Desk, and Cartridge Inspector — complete with clickable live objectives!
+2. **Move a Story Across Your Editorial Desk & Edit It Live:**
+   - Open **`Drafts & Docs (Shared)`**, pick your latest `newsroom-post-*.md`, and move it across **`📥 Slush → ✏️ Editing → 👀 Reviewed → ✅ Final`** (marking `Final` or `Published` automatically copies a `secret_guard`-scrubbed `.md` + `.email.html` into `drafts/final/`!).
+   - Click **`✏️ Edit Here`** to edit Markdown right inside Memport (toggle **`◫ Split Preview`** and press `Ctrl+S` to save!), **or** click **`↗ Open in Editor`** to choose **Notepad++**, **VS Code**, or your OS default app — when you save externally and switch back to Memport, the preview auto-reloads!
+3. **Expand the `🎛 Flight Bay Pad`:**
+   - Click **`🎛 Bay Pad`** in the top bar and **drag the bottom-right corner (`⤡`)** outward or inward — watch the grid smoothly expand from `3×3` up to `6×5` pulling in more agent tiles live, with size- & memory-matched animal portraits (`🐘` heavyweights, `🦊`/`🐙`/`🦉` midweights, `🐦` nimble scouts — auto-color-differentiated when multiples share a species!).
+4. **Start Clean Tomorrow (`🌅 Fresh Day` & `📦 Clear Chat`):**
+   - Before a new workday, click **`🌅 Fresh Day`** on a Team Deck to clear yesterday's stale cues and stashed tasks in one click, or click **`📦 Clear Chat`** inside `#channel` to non-destructively archive the transcript to `drafts/chat-archives/*.md` and start with a crisp empty room.
+
+---
+
 ## Common Gotchas & 10-Second Fixes
 
 | What Happened | 10-Second Fix |

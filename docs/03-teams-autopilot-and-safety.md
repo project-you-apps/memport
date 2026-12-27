@@ -45,11 +45,14 @@ Every Team card (e.g., `✈ AI Newsroom`) has a 3-way flight mode switch:
 
 ---
 
-## 4. Per-Story Clean-Canvas Draft Buffers & `📝 Revise`
+## 4. Per-Story Clean-Canvas Draft Buffers, Same-Topic Dedup & Editorial Desk
 
-To prevent yesterday's finished article from bleeding into today's new blog post:
-- **Fresh Team Pass → Clean Canvas:** `ai-journalist` automatically starts with an empty draft buffer plus a compact `ALREADY PUBLISHED ARTICLES` dedup list (shared with Researcher & Analyst too!) so every new pass writes a brand-new topic.
+To prevent yesterday's finished article from bleeding into today's new blog post (or 3 different outlets covering the same headline from spawning duplicate pieces):
+- **Fresh Team Pass → Clean Canvas + 48h Same-Topic Dedup:** `ai-journalist` automatically starts with an empty draft buffer, while `ai-researcher` deduplicates **both** exact seen URLs (`seen_urls`) **and** different outlets covering the same story/entities published in the last 48 hours (`48H RECENTLY COVERED TOPICS` blocklist + Jaccard/entity overlap filter).
 - **Targeted Revision → Pulls *That* Exact Story:** Open any past draft in **Drafts & Docs (Shared)** and click **`📝 Revise`** (or name its `.md` file in a cue/chat message). Memport loads **only that specific draft** into `ai-journalist`'s buffer so it can bounce cleanly between revisions and brand-new stories!
+- **Editorial Desk & Live Editing (`v0.9.6–v0.9.8`):** Move drafts across **`📥 Slush → ✏️ Editing → 👀 Reviewed → ✅ Final → 📰 Published → 📦 Archive`** (promoting to `Final` or `Published` auto-copies scrubbed `.md` + `.email.html` into `drafts/final/`). Edit directly inside Memport via **`✏️ Edit Here`** (with Split Preview + `Ctrl+S` + `secret_guard`) or launch your preferred desktop app via **`↗ Open in Editor`** (auto-detects Notepad++, VS Code, or System Default, and auto-reloads on window focus!).
+- **`🌅 Fresh Day` Reset & Chat Archiving:** Click **`🌅 Fresh Day`** on any Team Deck to clear stale open cues, discard paused/stashed tasks, release lingering `COMPLETED` locks, and drop a morning divider — without ever touching your `.cart.npz` cartridges or drafts. Use **`💾 Export`** and **`📦 Clear Chat`** inside `#channel` to archive transcripts cleanly to `drafts/chat-archives/*.md`.
+- **`⛽ Fuel Check Before Takeoff` & `⛽ Refuel & Retry`:** When a brief requests long-form output (`1,200+ words`, `feature`, `working paper`) while a writer bay is still on `Brief` (`640`) or `Standard` (`1.5k`), Memport offers a 1-click fuel bump to `Feature` (`3k`) before launch; if any flight ever hits `FUEL_CAP`, the bay card displays a 1-click **`⛽ Refuel & Retry`** button (`Brief → Standard → Feature → Deep 4k`)!
 
 ---
 

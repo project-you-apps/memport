@@ -146,7 +146,17 @@ FUEL_PRESETS: dict[str, int] = {
     "brief": 640,
     "standard": 1536,
     "feature": 3072,
+    "deep": 4096,
 }
+FUEL_ORDER = ("brief", "standard", "feature", "deep")
+
+
+def _next_fuel_preset(cur: str) -> str:
+    c = (cur or "standard").strip().lower()
+    if c in FUEL_ORDER:
+        idx = FUEL_ORDER.index(c)
+        return FUEL_ORDER[min(len(FUEL_ORDER) - 1, idx + 1)]
+    return "feature"
 
 DEFAULT_TEAMS = [
     {
@@ -3085,6 +3095,7 @@ def read_cart_passages_direct(cart_id: str, limit: int = 30, offset: int = 0) ->
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ACTIVE_FLIGHTS: dict[str, threading.Thread] = {}
+_BAY_FUEL_CAPPED: dict[str, dict[str, Any]] = {}
 _FLIGHTS_LOCK = threading.Lock()
 
 
@@ -3206,6 +3217,94 @@ def _is_tower_bay(bay_id: str) -> bool:
     with _DB_LOCK, get_db() as conn:
         row = conn.execute("SELECT is_tower FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
         return bool(row and row["is_tower"])
+
+
+_TOPIC_STOPWORDS = frozenset({
+    "about", "after", "again", "against", "agent", "agents", "ahead", "almost", "already", "also",
+    "always", "among", "another", "answer", "answers", "article", "artificial", "based", "because",
+    "become", "before", "being", "between", "beyond", "bigger", "brand", "brief", "build", "building",
+    "business", "change", "changes", "changing", "company", "companies", "content", "could", "create",
+    "creation", "daily", "digital", "driven", "early", "edition", "emerging", "engine", "engines",
+    "every", "feature", "first", "focus", "fresh", "from", "future", "global", "going", "great",
+    "guide", "have", "headline", "headlines", "heres", "human", "impact", "industry", "inside",
+    "intelligence", "into", "issue", "just", "keep", "know", "landscape", "large", "latest", "launch",
+    "launches", "learn", "like", "local", "long", "look", "looking", "machine", "major", "make",
+    "making", "market", "media", "might", "model", "models", "more", "most", "much", "navigating",
+    "need", "needs", "news", "next", "open", "other", "over", "paper", "part", "people", "platform",
+    "platforms", "post", "power", "product", "public", "publisher", "publishers", "publishing",
+    "really", "recent", "report", "reports", "research", "review", "right", "rise", "said", "says",
+    "search", "shift", "should", "show", "shows", "since", "small", "some", "state", "still", "story",
+    "stories", "study", "system", "systems", "take", "takes", "tech", "technology", "than", "that",
+    "their", "them", "then", "there", "these", "they", "thing", "things", "think", "this", "those",
+    "three", "through", "time", "today", "tool", "tools", "towards", "trade", "trends", "under",
+    "update", "using", "very", "want", "what", "when", "where", "which", "while", "will", "with",
+    "without", "work", "world", "would", "year", "years", "your",
+})
+
+
+def _topic_tokens(text: str) -> set[str]:
+    words = re.findall(r"[a-zA-Z0-9][a-zA-Z0-9'-]{2,}", (text or "").lower())
+    out: set[str] = set()
+    for w in words:
+        w = w.strip("'-")
+        if len(w) >= 4 and w not in _TOPIC_STOPWORDS and not w.isdigit():
+            out.add(w)
+    return out
+
+
+def _extract_recent_topic_fingerprints(hours: int = 48, limit: int = 12) -> list[dict[str, Any]]:
+    """Extract distinctive topic/entity token sets from recently published drafts (48h window)."""
+    if not DRAFTS_DIR.exists():
+        return []
+    cutoff = time.time() - max(1, hours) * 3600.0
+    posts = sorted(DRAFTS_DIR.glob("newsroom-post-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    fps: list[dict[str, Any]] = []
+    for p in posts:
+        try:
+            if p.stat().st_mtime < cutoff:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")[:3500]
+            m_h1 = re.search(r"^#\s+(.+)$", txt, re.M)
+            title = m_h1.group(1).strip() if m_h1 else p.stem
+            urls = re.findall(r"https?://[^\s)\]>]+", txt)
+            slug_blob = " ".join(re.sub(r"https?://[^/]+/", "", u).replace("-", " ").replace("/", " ") for u in urls[:6])
+            toks = _topic_tokens(f"{title} {slug_blob}")
+            if toks:
+                fps.append({"file": p.name, "title": title, "tokens": toks})
+            if len(fps) >= limit:
+                break
+        except Exception:
+            continue
+    return fps
+
+
+def _filter_same_topic_headlines(
+    headlines: list[dict[str, Any]],
+    recent_fps: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split wire headlines into (fresh_topic, same_topic_dups) against 48h published stories."""
+    if not recent_fps:
+        return list(headlines), []
+    fresh: list[dict[str, Any]] = []
+    dups: list[dict[str, Any]] = []
+    for h in headlines:
+        url_slug = re.sub(r"https?://[^/]+/", "", str(h.get("url") or "")).replace("-", " ").replace("/", " ")
+        htoks = _topic_tokens(f"{h.get('title', '')} {url_slug}")
+        matched_title = ""
+        if htoks:
+            for fp in recent_fps:
+                ftoks = fp["tokens"]
+                inter = htoks & ftoks
+                union = htoks | ftoks
+                jacc = (len(inter) / len(union)) if union else 0.0
+                if len(inter) >= 2 or jacc >= 0.35:
+                    matched_title = fp["title"]
+                    break
+        if matched_title:
+            dups.append({**h, "_dup_of": matched_title})
+        else:
+            fresh.append(h)
+    return fresh, dups
 
 
 def _execute_bay_flight(
@@ -3439,8 +3538,11 @@ def _execute_bay_flight(
             update_bay_fields(bay_id, ticker="Fetching team RSS Wire + deduplicating seen stories...")
             q_hint = "AI LLM agent"
             headlines = fetch_live_ai_headlines(q_hint, limit=24, team_id=eff_wire_tid)
-            # Autopilot / multi-pass RSS dedup: prioritize unseen URLs so Pass 2 & Pass 3 pick brand-new stories!
+            # Autopilot / multi-pass RSS dedup:
+            # 1) Prioritize unseen URLs AND 2) filter/demote different outlets covering the exact same story published in last 48h!
             is_autopilot_pass = "[AUTOPILOT PASS" in (mission or "")
+            recent_topic_fps = _extract_recent_topic_fingerprints(hours=48, limit=12)
+            topic_deduped_n = 0
             try:
                 with _DB_LOCK, get_db() as conn:
                     seen_set = {
@@ -3448,11 +3550,16 @@ def _execute_bay_flight(
                         for r in conn.execute("SELECT url FROM seen_urls WHERE team_id = ?", (eff_wire_tid,)).fetchall()
                     }
                 unseen_hl = [h for h in headlines if h.get("url") and h["url"] not in seen_set]
-                if is_autopilot_pass and len(unseen_hl) >= 4:
+                seen_hl = [h for h in headlines if h not in unseen_hl]
+                fresh_unseen, dup_unseen = _filter_same_topic_headlines(unseen_hl, recent_topic_fps)
+                topic_deduped_n = len(dup_unseen)
+                if is_autopilot_pass and len(fresh_unseen) >= 4:
+                    headlines = fresh_unseen[:16]
+                elif fresh_unseen:
+                    headlines = (fresh_unseen + dup_unseen + seen_hl)[:18]
+                elif is_autopilot_pass and len(unseen_hl) >= 4:
                     headlines = unseen_hl[:16]
                 elif unseen_hl:
-                    # Put unseen stories first while keeping total pool rich
-                    seen_hl = [h for h in headlines if h not in unseen_hl]
                     headlines = (unseen_hl + seen_hl)[:18]
                 else:
                     headlines = headlines[:18]
@@ -3472,12 +3579,21 @@ def _execute_bay_flight(
             hl_text = "\n".join(
                 f"- [{h.get('source', 'Wire')}] {h['title']} | {h['url']} ({h['created_at']}"
                 + (f", {h['points']} pts, {h['comments']} comments" if h.get("points") else "")
+                + (f" [SKIP: similar to '{h['_dup_of'][:50]}']" if h.get("_dup_of") else "")
                 + ")"
                 for h in headlines
             )
             context_blocks.append(
                 f"=== LIVE RSS NEWS WIRE ({' · '.join(src_names)}) ===\n{hl_text}"
             )
+            if recent_topic_fps:
+                block_lines = "\n".join(
+                    f"- {fp['title']} (entities: {', '.join(sorted(fp['tokens'])[:8])})"
+                    for fp in recent_topic_fps[:6]
+                )
+                context_blocks.append(
+                    f"=== 48H RECENTLY COVERED TOPICS (SAME-TOPIC ENTITY BLOCKLIST — PICK DIFFERENT STORIES!) ===\n{block_lines}"
+                )
             if pub_archive:
                 context_blocks.append(
                     f"=== ALREADY PUBLISHED ARTICLES (PICK FRESH, UNCOVERED STORIES — DO NOT REPEAT THESE TOPICS!) ===\n{pub_archive}"
@@ -3487,7 +3603,7 @@ def _execute_bay_flight(
                 context_blocks.append(
                     f"=== OWN PRIOR RESEARCH ({cart_id}, latest 2 — pick DIFFERENT stories/angles from what you already filed!) ===\n{own_prev}"
                 )
-            append_flight_log(bay_id, "WEB_FETCH", f"Fetched {len(headlines)} live stories across {len(src_names)} sources (own prior={len(own_prev)}c)", detail=hl_text)
+            append_flight_log(bay_id, "WEB_FETCH", f"Fetched {len(headlines)} live stories across {len(src_names)} sources (topic_deduped={topic_deduped_n}, own prior={len(own_prev)}c)", detail=hl_text)
             hot_topics.extend(["rss-wire", q_hint])
         elif role == "analyst" and is_newsroom:
             update_bay_fields(bay_id, ticker="Reading latest newsroom-research + checking archive...")
@@ -3909,12 +4025,23 @@ def _execute_bay_flight(
             detail=(f"THOUGHT:\n{thinking_text[:1500]}\n\nOUTPUT:\n{response_text[:8000]}" if thinking_text else response_text[:8000]),
         )
         if meta.get("done_reason") == "length":
+            next_fp = _next_fuel_preset(fuel_preset)
+            _BAY_FUEL_CAPPED[bay_id] = {
+                "fuel_preset": fuel_preset,
+                "num_predict": num_predict,
+                "next_preset": next_fp,
+                "next_tokens": FUEL_PRESETS.get(next_fp, 3072),
+                "last_mission": (mission or "")[:1800],
+                "at": utc_now(),
+            }
             append_flight_log(
                 bay_id,
                 "FUEL_CAP",
-                f"Hit token ceiling ({num_predict} tok). Switch this bay's Fuel preset to Feature (3072) or Custom for longer output.",
+                f"Hit token ceiling ({num_predict} tok). Click ⛽ Refuel & Retry to bump to {next_fp} ({FUEL_PRESETS.get(next_fp, 3072)} tok).",
                 level="WARN",
             )
+        else:
+            _BAY_FUEL_CAPPED.pop(bay_id, None)
 
         # Extract optional HANDOFF_TO and DM_USER lines
         handoff_target = ""
@@ -6532,6 +6659,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
             "aperture": b.get("aperture", "balanced") or "balanced",
             "fuel_preset": fp,
             "num_predict": np_tok,
+            "fuel_capped": _BAY_FUEL_CAPPED.get(b["bay_id"]) if not is_flying else None,
             "aircraft": classify_aircraft(b.get("model", DEFAULT_MODEL)),
             "tools": get_bay_tools(b),
             "status": b["status"],
@@ -8512,6 +8640,46 @@ class MemportHandler(BaseHTTPRequestHandler):
                 controller=str(body.get("controller") or "👤 Managing Editor"),
             )
             self._send_json({"ok": ok, "bay_id": bay_id, "message": msg}, 202 if ok else 409)
+            return
+
+        # POST /api/bay/<bay_id>/refuel-retry — 1-click Fuel bump (brief->standard->feature->deep) & relaunch after FUEL_CAP!
+        m_rf = re.match(r"^/api/bay/([^/]+)/refuel-retry$", path)
+        if m_rf:
+            bay_id = urllib.parse.unquote(m_rf.group(1))
+            with _DB_LOCK, get_db() as conn:
+                brow = conn.execute("SELECT fuel_preset, num_predict FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+                if not brow:
+                    self._send_json({"ok": False, "error": f"Bay '{bay_id}' not found"}, 404)
+                    return
+                cur_fp, _ = resolve_fuel_tokens(brow["fuel_preset"], brow["num_predict"])
+                cap_info = _BAY_FUEL_CAPPED.pop(bay_id, None) or {}
+                target_fp = str(body.get("fuel_preset") or _next_fuel_preset(cur_fp)).strip().lower()
+                if target_fp not in FUEL_PRESETS:
+                    target_fp = _next_fuel_preset(cur_fp)
+                target_tok = FUEL_PRESETS[target_fp]
+                conn.execute(
+                    "UPDATE bays SET fuel_preset = ?, num_predict = ?, updated_at = ? WHERE bay_id = ?",
+                    (target_fp, target_tok, now, bay_id),
+                )
+                conn.commit()
+            retry_mission = str(body.get("mission") or cap_info.get("last_mission") or "").strip()
+            ok, msg = launch_bay_flight(
+                bay_id,
+                mission=retry_mission,
+                num_predict_override=target_tok,
+                override_hold=bool(body.get("override_hold", False)),
+                controller=str(body.get("controller") or "👤 Managing Editor"),
+            )
+            self._send_json(
+                {
+                    "ok": ok,
+                    "bay_id": bay_id,
+                    "fuel_preset": target_fp,
+                    "num_predict": target_tok,
+                    "message": f"⛽ Refueled {bay_id} → {target_fp} ({target_tok} tok) & relaunched!" if ok else msg,
+                },
+                202 if ok else 409,
+            )
             return
 
         # POST /api/bay/<bay_id>/save-trail — imprint latest flight footsteps as a reusable Playbook/Trace into personal cart
