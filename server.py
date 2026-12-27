@@ -36,6 +36,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -5816,9 +5817,9 @@ def list_draft_files() -> list[dict[str, Any]]:
     return out
 
 
-def read_draft_file(rel_path: str) -> dict[str, Any] | None:
-    clean = rel_path.replace("\\", "/").lstrip("/")
-    if ".." in clean:
+def _resolve_draft_path(rel_path: str, *, writable_only: bool = False) -> Path | None:
+    clean = (rel_path or "").replace("\\", "/").lstrip("/")
+    if not clean or ".." in clean:
         return None
     stripped = clean[len("memport-proto/"):] if clean.startswith("memport-proto/") else clean
     full: Path | None = None
@@ -5833,6 +5834,31 @@ def read_draft_file(rel_path: str) -> dict[str, Any] | None:
             break
     if not full:
         return None
+    if writable_only:
+        if full.suffix.lower() != ".md":
+            return None
+        try:
+            full.relative_to(DRAFTS_DIR.resolve())
+        except ValueError:
+            return None
+    return full
+
+
+def _is_editable_draft(full: Path) -> bool:
+    if full.suffix.lower() != ".md":
+        return False
+    try:
+        full.resolve().relative_to(DRAFTS_DIR.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def read_draft_file(rel_path: str) -> dict[str, Any] | None:
+    clean = rel_path.replace("\\", "/").lstrip("/")
+    full = _resolve_draft_path(clean, writable_only=False)
+    if not full:
+        return None
     text = full.read_text(encoding="utf-8", errors="replace")
     meta = _parse_draft_meta(full, text)
     dm = get_draft_meta_map().get(clean) or {}
@@ -5845,12 +5871,222 @@ def read_draft_file(rel_path: str) -> dict[str, Any] | None:
         "date_day": meta["date_day"],
         "local_time": meta["local_time"],
         "is_post": meta["is_post"],
+        "editable": _is_editable_draft(full),
         "editorial_status": dm.get("status") or "draft",
         "editorial_notes": dm.get("notes") or "",
         "final_path": dm.get("final_path") or "",
         "has_email_html": full.with_suffix(".email.html").exists(),
         "markdown": text,
         "html": render_simple_markdown(text),
+    }
+
+
+def save_draft_file(rel_path: str, markdown: str) -> dict[str, Any]:
+    clean = (rel_path or "").replace("\\", "/").lstrip("/")
+    full = _resolve_draft_path(clean, writable_only=True)
+    if not full:
+        raise ValueError("Only existing Markdown (.md) files inside drafts/ can be saved here.")
+    safe_md, red_summary = _guard_redact(markdown or "")
+    full.write_text(safe_md, encoding="utf-8")
+    if MD_TO_EMAIL and MD_TO_EMAIL.exists():
+        try:
+            subprocess.run(
+                [sys.executable, str(MD_TO_EMAIL), str(full)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except Exception:
+            pass
+    dm = get_draft_meta_map().get(clean) or {}
+    ed_status = dm.get("status") or "draft"
+    final_synced = ""
+    if ed_status in ("final", "published"):
+        final_dir = DRAFTS_DIR / "final"
+        final_dir.mkdir(parents=True, exist_ok=True)
+        dest_md = final_dir / full.name
+        dest_md.write_text(safe_md, encoding="utf-8")
+        final_synced = str(dest_md.relative_to(TESTBED_DIR)).replace("\\", "/")
+        if MD_TO_EMAIL and MD_TO_EMAIL.exists():
+            try:
+                subprocess.run(
+                    [sys.executable, str(MD_TO_EMAIL), str(dest_md)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                )
+            except Exception:
+                pass
+    words = len(re.findall(r"\S+", safe_md))
+    return {
+        "ok": True,
+        "rel_path": clean,
+        "word_count": words,
+        "redacted_summary": red_summary,
+        "final_synced": final_synced,
+        "has_email_html": full.with_suffix(".email.html").exists(),
+        "markdown": safe_md,
+        "html": render_simple_markdown(safe_md),
+        "updated_at": utc_now(),
+    }
+
+
+def detect_local_editors() -> list[dict[str, Any]]:
+    def _first_existing(cands: list[str]) -> str:
+        for c in cands:
+            if not c:
+                continue
+            p = Path(os.path.expandvars(c))
+            if p.is_file():
+                return str(p)
+        return ""
+
+    npp_path = _first_existing([
+        shutil.which("notepad++") or "",
+        r"C:\Program Files\Notepad++\notepad++.exe",
+        r"C:\Program Files (x86)\Notepad++\notepad++.exe",
+    ])
+    vscode_path = _first_existing([
+        shutil.which("code") or "",
+        r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe",
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+    ])
+    out: list[dict[str, Any]] = [
+        {
+            "id": "system",
+            "label": "System Default (.md app)",
+            "path": "",
+            "available": True,
+            "hint": "Opens with your OS default application for Markdown files",
+        },
+        {
+            "id": "notepad++",
+            "label": "Notepad++",
+            "path": npp_path,
+            "available": bool(npp_path),
+            "hint": npp_path or "Not found in default Program Files directories",
+        },
+        {
+            "id": "vscode",
+            "label": "VS Code",
+            "path": vscode_path,
+            "available": bool(vscode_path),
+            "hint": vscode_path or "Not found on PATH or default install folder",
+        },
+    ]
+    if os.name == "nt":
+        np_exe = _first_existing([shutil.which("notepad.exe") or "", r"C:\Windows\System32\notepad.exe"])
+        out.append({
+            "id": "notepad",
+            "label": "Windows Notepad",
+            "path": np_exe,
+            "available": bool(np_exe),
+            "hint": np_exe or "Built-in Windows text editor",
+        })
+    out.append({
+        "id": "custom",
+        "label": "Custom Editor Executable…",
+        "path": "",
+        "available": True,
+        "hint": "Enter full path to any editor (e.g., Typora, Obsidian, MarkText, Sublime)",
+    })
+    return out
+
+
+def get_editor_settings() -> dict[str, Any]:
+    mode = ""
+    custom_path = ""
+    try:
+        with _DB_LOCK, get_db() as conn:
+            rows = conn.execute(
+                "SELECT k, v FROM kv_settings WHERE k IN ('draft_editor_mode', 'draft_editor_custom_path')"
+            ).fetchall()
+            for r in rows:
+                if r["k"] == "draft_editor_mode":
+                    mode = (r["v"] or "").strip()
+                elif r["k"] == "draft_editor_custom_path":
+                    custom_path = (r["v"] or "").strip()
+    except Exception:
+        pass
+    return {
+        "mode": mode,
+        "custom_path": custom_path,
+        "editors": detect_local_editors(),
+    }
+
+
+def save_editor_settings(mode: str, custom_path: str = "") -> dict[str, Any]:
+    clean_mode = (mode or "").strip().lower()
+    allowed = {"", "system", "notepad++", "vscode", "notepad", "custom"}
+    if clean_mode not in allowed:
+        raise ValueError(f"Unsupported editor mode '{clean_mode}'.")
+    clean_custom = (custom_path or "").strip().strip('"')
+    if clean_mode == "custom" and clean_custom and not Path(clean_custom).is_file():
+        raise ValueError(f"Custom editor executable not found: {clean_custom}")
+    now = utc_now()
+    with _DB_LOCK, get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('draft_editor_mode', ?, ?)",
+            (clean_mode, now),
+        )
+        if custom_path is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('draft_editor_custom_path', ?, ?)",
+                (clean_custom, now),
+            )
+        conn.commit()
+    return {"ok": True, **get_editor_settings()}
+
+
+def open_draft_external(
+    rel_path: str,
+    *,
+    mode: str = "",
+    custom_path: str = "",
+    remember: bool = False,
+) -> dict[str, Any]:
+    clean = (rel_path or "").replace("\\", "/").lstrip("/")
+    full = _resolve_draft_path(clean, writable_only=False)
+    if not full or full.suffix.lower() != ".md":
+        raise ValueError("Markdown draft not found.")
+    cfg = get_editor_settings()
+    eff_mode = (mode or "").strip().lower() or cfg["mode"]
+    eff_custom = (custom_path or "").strip().strip('"') or cfg["custom_path"]
+    if not eff_mode:
+        return {"ok": False, "needs_choice": True, "rel_path": clean, **cfg}
+    editors_by_id = {e["id"]: e for e in cfg["editors"]}
+    if eff_mode == "system":
+        if os.name == "nt":
+            os.startfile(str(full))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(full)], close_fds=True)
+        else:
+            subprocess.Popen(["xdg-open", str(full)], close_fds=True)
+        chosen_label = "System Default"
+    elif eff_mode == "custom":
+        if not eff_custom or not Path(eff_custom).is_file():
+            raise ValueError(f"Custom editor executable not found: {eff_custom or '(empty)'}")
+        subprocess.Popen([str(Path(eff_custom)), str(full)], close_fds=True)
+        chosen_label = Path(eff_custom).name
+    elif eff_mode in editors_by_id:
+        ed = editors_by_id[eff_mode]
+        exe = ed.get("path") or ""
+        if not exe or not Path(exe).is_file():
+            raise ValueError(f"{ed['label']} was not found on this machine. Please pick another editor.")
+        subprocess.Popen([exe, str(full)], close_fds=True)
+        chosen_label = ed["label"]
+    else:
+        raise ValueError(f"Unknown editor mode: {eff_mode}")
+    if remember:
+        save_editor_settings(eff_mode, eff_custom)
+    return {
+        "ok": True,
+        "rel_path": clean,
+        "mode": eff_mode,
+        "editor_label": chosen_label,
+        "file_path": str(full),
     }
 
 
@@ -6985,6 +7221,10 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"team_id": tid, "feeds": get_team_feeds(tid)})
             return
 
+        if path == "/api/settings/editor":
+            self._send_json(get_editor_settings())
+            return
+
         if path == "/api/drafts":
             rel = qs.get("path", [""])[0].strip()
             if rel:
@@ -7124,6 +7364,53 @@ class MemportHandler(BaseHTTPRequestHandler):
                 return
             try:
                 res = set_draft_editorial_status(rel_p, st_val, notes=notes_val)
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/drafts/save — Save edited Markdown in-app (secret_guard scrubbed + .email.html regenerated!)
+        if path == "/api/drafts/save":
+            rel_p = str(body.get("path") or body.get("rel_path") or "").strip()
+            md_val = body.get("markdown")
+            if not rel_p or md_val is None:
+                self._send_json({"error": "path and markdown are required"}, 400)
+                return
+            try:
+                res = save_draft_file(rel_p, str(md_val))
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/settings/editor — Save preferred external Markdown editor (system / notepad++ / vscode / notepad / custom)
+        if path == "/api/settings/editor":
+            mode_val = str(body.get("mode") or "")
+            custom_val = str(body.get("custom_path") or "")
+            try:
+                res = save_editor_settings(mode_val, custom_val)
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            return
+
+        # POST /api/drafts/open-external — Open a local Markdown draft in user's preferred desktop editor (loopback-only!)
+        if path == "/api/drafts/open-external":
+            client_ip = (self.client_address[0] or "").strip()
+            if client_ip not in ("127.0.0.1", "::1", "localhost"):
+                self._send_json({"error": "External editor launch is only permitted from localhost (127.0.0.1)."}, 403)
+                return
+            rel_p = str(body.get("path") or body.get("rel_path") or "").strip()
+            if not rel_p:
+                self._send_json({"error": "path is required"}, 400)
+                return
+            try:
+                res = open_draft_external(
+                    rel_p,
+                    mode=str(body.get("mode") or ""),
+                    custom_path=str(body.get("custom_path") or ""),
+                    remember=bool(body.get("remember", False)),
+                )
                 self._send_json(res)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)

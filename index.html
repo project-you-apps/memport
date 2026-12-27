@@ -586,6 +586,64 @@
     .draft-body pre { background: #0a101b; border: 1px solid var(--border); padding: 10px; border-radius: 6px; overflow-x: auto; }
     .draft-body a { color: var(--cyan); }
     .draft-body img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); margin: 8px 0 14px; display: block; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+    .draft-editor-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 6px 10px;
+      margin-bottom: 8px;
+      border-radius: 8px;
+      background: rgba(15,23,42,.92);
+      border: 1px solid rgba(56,189,248,.4);
+      font-size: 11px;
+    }
+    .draft-editor-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 10px;
+      min-height: 420px;
+    }
+    .draft-editor-grid.split {
+      grid-template-columns: 1fr 1fr;
+    }
+    .draft-editor-textarea {
+      width: 100%;
+      min-height: 460px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0a101b;
+      color: #e2e8f0;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      resize: vertical;
+      outline: none;
+    }
+    .draft-editor-textarea:focus {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 2px rgba(56,189,248,.16);
+    }
+    .editor-option-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: rgba(15,23,42,.72);
+      cursor: pointer;
+      transition: border-color .15s, background .15s;
+    }
+    .editor-option-card:hover {
+      border-color: rgba(56,189,248,.55);
+      background: rgba(20,31,52,.9);
+    }
+    .editor-option-card.unavailable {
+      opacity: .52;
+      cursor: not-allowed;
+    }
     .empty { color: var(--muted); text-align: center; padding: 26px 14px; font-style: italic; }
 
     .toast {
@@ -1810,6 +1868,25 @@
     </div>
   </div>
 
+  <!-- EXTERNAL MARKDOWN EDITOR CHOOSER MODAL -->
+  <div id="editorChoiceBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
+    <div class="modal-card" style="width:min(540px,96vw);border-color:var(--cyan);box-shadow:0 18px 48px rgba(0,0,0,.7),0 0 24px rgba(56,189,248,.22)">
+      <div class="modal-hdr" style="color:#e0f2fe">
+        <span>↗ Choose External Markdown Editor</span>
+        <button id="editorChoiceCloseBtn" class="btn-xs">✕ Close</button>
+      </div>
+      <div id="editorChoiceBody" class="modal-body" style="display:flex;flex-direction:column;gap:8px"></div>
+      <div class="modal-ftr" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:#cbd5e1;margin-right:auto;cursor:pointer">
+          <input id="editorRememberChk" type="checkbox" checked />
+          Remember my choice
+        </label>
+        <button id="editorChoiceSaveOnlyBtn" class="btn-xs" title="Save preference without opening a file yet">Save Preference</button>
+        <button id="editorChoiceOpenBtn" class="btn-xs btn-takeoff">↗ Open Draft Now</button>
+      </div>
+    </div>
+  </div>
+
   <!-- v0.9.7 INTERACTIVE SPOTLIGHT WALKTHROUGH (VIDEO-GAME COACH MARKS) -->
   <div id="tourSpotlight" class="tour-spotlight" aria-hidden="true"></div>
   <aside id="tourCard" class="tour-card" aria-label="Interactive Spotlight Walkthrough">
@@ -1857,6 +1934,13 @@
       cueModalBayId: null,
       feedsModalTeamId: null,
       lastOpenedDraftMd: '',
+      lastOpenedDraftRel: '',
+      lastOpenedDraftObj: null,
+      draftEditMode: false,
+      draftSplitPreview: false,
+      draftDirty: false,
+      externalEditPendingReload: false,
+      editorModalTargetRel: '',
       verbosity: 'terse',
       activeChatChannel: 'ai-newsroom',
       lastChatHtml: null,
@@ -4551,16 +4635,110 @@
       }
     }
 
-    async function loadDraft() {
-      const rel = $('draftSelect').value;
-      if (!rel) return;
-      $('newDraftBadge').style.display = 'none';
-      const res = await api(`/api/drafts?path=${encodeURIComponent(rel)}`);
-      if (res.error) {
-        $('draftContent').innerHTML = `<div class="empty" style="color:var(--red)">${esc(res.error)}</div>`;
+    function renderQuickMdPreview(md) {
+      const lines = String(md || '').split(/\r?\n/);
+      const out = [];
+      for (const ln of lines) {
+        const s = ln.trim();
+        if (!s) { out.push('<div style="height:6px"></div>'); continue; }
+        if (s.startsWith('<!--') && s.endsWith('-->')) continue;
+        const imgM = s.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        if (imgM) {
+          out.push(`<img src="${esc(imgM[2])}" alt="${esc(imgM[1])}" style="max-width:100%;border-radius:8px;margin:6px 0" />`);
+          continue;
+        }
+        if (s.startsWith('### ')) { out.push(`<h3>${esc(s.slice(4))}</h3>`); continue; }
+        if (s.startsWith('## ')) { out.push(`<h2>${esc(s.slice(3))}</h2>`); continue; }
+        if (s.startsWith('# ')) { out.push(`<h1>${esc(s.slice(2))}</h1>`); continue; }
+        if (s === '---' || s === '***') { out.push('<hr style="border-color:var(--border);margin:10px 0"/>'); continue; }
+        let htmlLn = esc(ln)
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+          .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+          .replace(/`([^`]+)`/g, '<code>$1</code>');
+        if (/^[-*]\s+/.test(s)) {
+          out.push(`<div style="padding-left:14px">• ${htmlLn.replace(/^\s*[-*]\s+/, '')}</div>`);
+        } else {
+          out.push(`<p style="margin:0 0 8px">${htmlLn}</p>`);
+        }
+      }
+      return out.join('\n');
+    }
+
+    function closeEditorChoiceModal() {
+      $('editorChoiceBackdrop').classList.remove('open');
+      state.editorModalTargetRel = '';
+    }
+
+    async function openEditorChoiceModal(relPath = '', cfgIn = null) {
+      const cfg = cfgIn || await api('/api/settings/editor');
+      state.editorModalTargetRel = relPath || state.lastOpenedDraftRel || '';
+      const editors = cfg.editors || [];
+      const detectedPreferred = editors.find(e => e.id === 'notepad++' && e.available)?.id
+        || editors.find(e => e.id === 'vscode' && e.available)?.id
+        || 'system';
+      const curMode = cfg.mode || detectedPreferred;
+      const customVal = cfg.custom_path || '';
+      $('editorChoiceBody').innerHTML = `
+        <div style="font-size:12px;color:#cbd5e1;line-height:1.45">
+          Pick which desktop app Memport should launch when you click <b>↗ Open in Editor</b>.
+          You can also edit anytime right inside Memport with <b>✏️ Edit Here</b>.
+        </div>
+        ${editors.map(ed => `
+          <label class="editor-option-card ${ed.available ? '' : 'unavailable'}">
+            <input type="radio" name="draftEditorPick" value="${esc(ed.id)}" ${curMode === ed.id ? 'checked' : ''} ${ed.available ? '' : 'disabled'} style="margin-top:2px" />
+            <div style="flex:1;min-width:0">
+              <div style="font-size:12.5px;font-weight:700;color:#f1f5f9">
+                ${esc(ed.label)}
+                ${ed.id === 'notepad++' && ed.available ? '<span class="tag" style="margin-left:6px;color:var(--green);border-color:rgba(52,211,153,.45)">Detected</span>' : ''}
+                ${ed.id === 'vscode' && ed.available ? '<span class="tag" style="margin-left:6px;color:var(--cyan);border-color:rgba(56,189,248,.45)">Detected</span>' : ''}
+              </div>
+              <div style="font-size:11px;color:var(--muted);word-break:break-all;margin-top:2px">${esc(ed.hint || '')}</div>
+            </div>
+          </label>
+        `).join('')}
+        <div id="editorCustomPathRow" style="display:${curMode === 'custom' ? 'block' : 'none'};padding:4px 2px">
+          <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px">Custom Editor Executable Path (.exe / binary)</label>
+          <input id="editorCustomPathInput" type="text" style="width:100%" value="${esc(customVal)}" placeholder="e.g. C:\\Program Files\\Notepad++\\notepad++.exe" />
+        </div>
+      `;
+      $('editorChoiceBody').querySelectorAll('input[name="draftEditorPick"]').forEach(inp => {
+        inp.onchange = () => {
+          $('editorCustomPathRow').style.display = inp.value === 'custom' ? 'block' : 'none';
+        };
+      });
+      $('editorChoiceOpenBtn').style.display = state.editorModalTargetRel ? '' : 'none';
+      $('editorChoiceBackdrop').classList.add('open');
+    }
+
+    async function launchExternalDraft(rel, opts = {}) {
+      const r = await api('/api/drafts/open-external', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: rel,
+          mode: opts.mode || '',
+          custom_path: opts.custom_path || '',
+          remember: !!opts.remember,
+        }),
+      });
+      if (r.needs_choice) {
+        await openEditorChoiceModal(rel, r);
         return;
       }
-      state.lastOpenedDraftMd = res.markdown || '';
+      if (!r.ok) {
+        toast(r.error || 'Could not open external editor');
+        if (/not found/i.test(r.error || '')) await openEditorChoiceModal(rel);
+        return;
+      }
+      state.externalEditPendingReload = true;
+      toast(`↗ Opened in ${r.editor_label} — switch back to Memport when saved to auto-reload!`);
+    }
+
+    function renderOpenedDraftView() {
+      const res = state.lastOpenedDraftObj;
+      if (!res) return;
+      const rel = res.rel_path;
       const todayKey = localDayKey(new Date().toISOString());
       const isToday = res.date_day === todayKey;
       const dayTag = res.is_post
@@ -4586,9 +4764,97 @@
         <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px 10px;margin-bottom:10px;border-radius:8px;background:rgba(15,23,42,.75);border:1px solid var(--border)">
           <span style="font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase">Move on Desk:</span>
           ${stages.map(([k, lbl]) => `<button class="btn-xs ${curStage === k ? 'btn-encourage' : ''}" data-set-dstatus="${k}" title="${k === 'final' || k === 'published' ? 'Promotes & copies scrubbed .md + .email.html into drafts/final/' : `Mark as ${lbl}`}">${lbl}</button>`).join('')}
+          <span style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap">
+            ${res.editable ? `<button id="draftEditHereBtn" class="btn-xs ${state.draftEditMode ? 'btn-takeoff' : 'btn-primary'}" title="Edit this Markdown draft right inside Memport (runs secret_guard &amp; updates .email.html on save)">${state.draftEditMode ? '👁 Back to Preview' : '✏️ Edit Here'}</button>` : ''}
+            <button id="draftOpenExternalBtn" class="btn-xs" title="Open this file in your preferred desktop Markdown editor (Notepad++, VS Code, System Default, etc.)">↗ Open in Editor</button>
+            <button id="draftEditorPrefBtn" class="btn-xs" title="Choose or change your preferred external Markdown editor">⚙</button>
+            <button id="draftReloadDiskBtn" class="btn-xs" title="Reload this draft from disk (picks up external editor saves)">↻</button>
+          </span>
         </div>
       `;
-      $('draftContent').innerHTML = `${byline}<div class="draft-body">${res.html}</div>`;
+
+      if (state.draftEditMode && res.editable) {
+        const initWords = (res.markdown || '').trim() ? (res.markdown || '').trim().split(/\s+/).length : 0;
+        $('draftContent').innerHTML = `
+          ${byline}
+          <div class="draft-editor-bar">
+            <span style="color:#7dd3fc;font-weight:700">✏️ Editing ${esc(res.name)}</span>
+            <span id="draftEditWordCount" class="tag">${initWords} words</span>
+            <span id="draftEditDirtyTag" class="tag" style="display:none;color:var(--amber);border-color:rgba(245,158,11,.5)">● Unsaved</span>
+            <span style="margin-left:auto;display:inline-flex;gap:5px;flex-wrap:wrap">
+              <button id="draftSplitToggleBtn" class="btn-xs ${state.draftSplitPreview ? 'btn-primary' : ''}" title="Toggle live side-by-side Markdown preview">◫ Split Preview</button>
+              <button id="draftSaveHereBtn" class="btn-xs btn-takeoff" title="Save draft to disk, scrub via secret_guard, and regenerate .email.html (Ctrl+S)">💾 Save</button>
+              <button id="draftCancelEditBtn" class="btn-xs">✕ Cancel</button>
+            </span>
+          </div>
+          <div id="draftEditorGrid" class="draft-editor-grid ${state.draftSplitPreview ? 'split' : ''}">
+            <textarea id="draftMdEditor" class="draft-editor-textarea" spellcheck="true"></textarea>
+            <div id="draftLivePreview" class="draft-body" style="display:${state.draftSplitPreview ? 'block' : 'none'};max-height:540px;overflow:auto;padding:12px 14px;border:1px solid var(--border);border-radius:8px;background:rgba(15,23,42,.55)"></div>
+          </div>
+        `;
+        const ed = $('draftMdEditor');
+        ed.value = res.markdown || '';
+        const syncLive = () => {
+          const val = ed.value || '';
+          state.draftDirty = val !== (res.markdown || '');
+          $('draftEditDirtyTag').style.display = state.draftDirty ? '' : 'none';
+          const wc = val.trim() ? val.trim().split(/\s+/).length : 0;
+          $('draftEditWordCount').textContent = `${wc} words`;
+          if (state.draftSplitPreview) $('draftLivePreview').innerHTML = renderQuickMdPreview(val);
+        };
+        if (state.draftSplitPreview) $('draftLivePreview').innerHTML = renderQuickMdPreview(ed.value);
+        ed.addEventListener('input', syncLive);
+        const doSaveHere = async () => {
+          const btn = $('draftSaveHereBtn');
+          btn.disabled = true;
+          btn.textContent = 'Saving…';
+          const r = await api('/api/drafts/save', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ path: rel, markdown: ed.value }),
+          });
+          btn.disabled = false;
+          btn.textContent = '💾 Save';
+          if (!r.ok) {
+            toast(r.error || 'Could not save draft');
+            return;
+          }
+          state.draftDirty = false;
+          state.draftEditMode = false;
+          state.lastOpenedDraftMd = r.markdown || '';
+          const extras = [
+            `${r.word_count} words`,
+            r.final_synced ? 'drafts/final/ synced' : '',
+            r.redacted_summary ? `secret_guard: ${r.redacted_summary}` : '',
+          ].filter(Boolean).join(' · ');
+          toast(`💾 Saved ${res.name} (${extras})`);
+          await refreshState();
+          await loadDraft();
+        };
+        ed.addEventListener('keydown', (ev) => {
+          if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+            ev.preventDefault();
+            doSaveHere();
+          }
+        });
+        $('draftSaveHereBtn').onclick = doSaveHere;
+        $('draftCancelEditBtn').onclick = () => {
+          if (state.draftDirty && !confirm('Discard unsaved edits to this draft?')) return;
+          state.draftDirty = false;
+          state.draftEditMode = false;
+          renderOpenedDraftView();
+        };
+        $('draftSplitToggleBtn').onclick = () => {
+          state.draftSplitPreview = !state.draftSplitPreview;
+          $('draftEditorGrid').classList.toggle('split', state.draftSplitPreview);
+          $('draftLivePreview').style.display = state.draftSplitPreview ? 'block' : 'none';
+          $('draftSplitToggleBtn').classList.toggle('btn-primary', state.draftSplitPreview);
+          if (state.draftSplitPreview) $('draftLivePreview').innerHTML = renderQuickMdPreview(ed.value);
+        };
+      } else {
+        $('draftContent').innerHTML = `${byline}<div class="draft-body">${res.html}</div>`;
+      }
+
       $('draftContent').querySelectorAll('[data-set-dstatus]').forEach(btn => {
         btn.onclick = async () => {
           const nextSt = btn.dataset.setDstatus;
@@ -4608,6 +4874,49 @@
           }
         };
       });
+      const editBtn = $('draftEditHereBtn');
+      if (editBtn) {
+        editBtn.onclick = () => {
+          if (state.draftEditMode && state.draftDirty && !confirm('Discard unsaved edits and switch back to preview?')) return;
+          state.draftDirty = false;
+          state.draftEditMode = !state.draftEditMode;
+          renderOpenedDraftView();
+        };
+      }
+      const extBtn = $('draftOpenExternalBtn');
+      if (extBtn) extBtn.onclick = () => launchExternalDraft(rel);
+      const prefBtn = $('draftEditorPrefBtn');
+      if (prefBtn) prefBtn.onclick = () => openEditorChoiceModal(rel);
+      const reloadBtn = $('draftReloadDiskBtn');
+      if (reloadBtn) reloadBtn.onclick = async () => {
+        if (state.draftEditMode && state.draftDirty && !confirm('Reload from disk and discard unsaved in-app edits?')) return;
+        state.draftDirty = false;
+        await loadDraft();
+        toast('↻ Reloaded draft from disk');
+      };
+    }
+
+    async function loadDraft() {
+      const rel = $('draftSelect').value;
+      if (!rel) return;
+      if (state.draftEditMode && state.draftDirty && rel !== state.lastOpenedDraftRel) {
+        if (!confirm('You have unsaved edits in the current draft. Switch drafts anyway?')) {
+          $('draftSelect').value = state.lastOpenedDraftRel;
+          return;
+        }
+      }
+      $('newDraftBadge').style.display = 'none';
+      const res = await api(`/api/drafts?path=${encodeURIComponent(rel)}`);
+      if (res.error) {
+        $('draftContent').innerHTML = `<div class="empty" style="color:var(--red)">${esc(res.error)}</div>`;
+        return;
+      }
+      state.lastOpenedDraftMd = res.markdown || '';
+      state.lastOpenedDraftRel = res.rel_path || rel;
+      state.lastOpenedDraftObj = res;
+      state.draftEditMode = false;
+      state.draftDirty = false;
+      renderOpenedDraftView();
     }
 
     async function sendCue(payload) {
@@ -5736,6 +6045,41 @@
     $('feedsModalCloseBtn').onclick = closeFeedsModal;
     $('feedsModalDoneBtn').onclick = closeFeedsModal;
     $('feedsModalBackdrop').onclick = (e) => { if (e.target === $('feedsModalBackdrop')) closeFeedsModal(); };
+    $('editorChoiceCloseBtn').onclick = closeEditorChoiceModal;
+    $('editorChoiceBackdrop').onclick = (e) => { if (e.target === $('editorChoiceBackdrop')) closeEditorChoiceModal(); };
+    $('editorChoiceSaveOnlyBtn').onclick = async () => {
+      const picked = document.querySelector('input[name="draftEditorPick"]:checked')?.value || 'system';
+      const customPath = ($('editorCustomPathInput')?.value || '').trim();
+      const r = await api('/api/settings/editor', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: picked, custom_path: customPath }),
+      });
+      if (!r.ok) return toast(r.error || 'Could not save editor preference');
+      toast(`✓ Saved external editor preference: ${picked}`);
+      closeEditorChoiceModal();
+    };
+    $('editorChoiceOpenBtn').onclick = async () => {
+      const picked = document.querySelector('input[name="draftEditorPick"]:checked')?.value || 'system';
+      const customPath = ($('editorCustomPathInput')?.value || '').trim();
+      const remember = !!$('editorRememberChk')?.checked;
+      const targetRel = state.editorModalTargetRel || state.lastOpenedDraftRel;
+      closeEditorChoiceModal();
+      if (!targetRel) return;
+      await launchExternalDraft(targetRel, { mode: picked, custom_path: customPath, remember });
+    };
+    window.addEventListener('focus', async () => {
+      if (!state.externalEditPendingReload || state.draftEditMode || !state.lastOpenedDraftRel) return;
+      state.externalEditPendingReload = false;
+      const prevMd = state.lastOpenedDraftMd;
+      const res = await api(`/api/drafts?path=${encodeURIComponent(state.lastOpenedDraftRel)}`);
+      if (res && !res.error && res.markdown !== prevMd) {
+        state.lastOpenedDraftMd = res.markdown || '';
+        state.lastOpenedDraftObj = res;
+        renderOpenedDraftView();
+        toast('↻ Reloaded updated draft from external editor');
+      }
+    });
     $('copyDraftBtn').onclick = async () => {
       if (!state.lastOpenedDraftMd) return toast('Open a draft first');
       try {
