@@ -5089,7 +5089,7 @@ def parse_tasklist_steps(
                 continue
             parsed.append({
                 "seq": int(it.get("seq") or idx),
-                "title": title[:400],
+                "title": title[:2400],
                 "assigned_bay": str(it.get("assigned_bay") or "any").strip().lstrip("@") or "any",
                 "depends_on_seq": max(0, int(it.get("depends_on_seq") or 0)),
                 "hold_gate": 1 if it.get("hold_gate") else 0,
@@ -5125,7 +5125,7 @@ def parse_tasklist_steps(
         if ln:
             parsed.append({
                 "seq": seq,
-                "title": ln[:400],
+                "title": ln[:2400],
                 "assigned_bay": assigned,
                 "depends_on_seq": dep_seq,
                 "hold_gate": hold_gate,
