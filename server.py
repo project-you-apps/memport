@@ -3930,7 +3930,8 @@ def _execute_bay_flight(
                 dm_user_msgs.append(m_dm.group(1).strip())
             else:
                 clean_lines.append(line)
-        deliverable = "\n".join(clean_lines).strip()
+        # Strip stray trailing [PASS] marker when the agent actually wrote real prose above it
+        deliverable = re.sub(r"(?:\r?\n)+\s*[\[\(\*]*PASS[\]\)\*]*\.?\s*$", "", "\n".join(clean_lines).strip(), flags=re.I).strip()
         for dm_txt in dm_user_msgs[:3]:
             post_chat_message(
                 "dm-managing-editor",
@@ -4162,7 +4163,11 @@ def _execute_bay_flight(
 
         # Deterministic Team Relay continuation (skip on casual Chat @mentions or Tasklist-driven steps!)
         if tasklist_item_id is not None:
-            _complete_tasklist_item(tasklist_item_id, result_ref=result_ref or f"{bay_id}:landed", notes=f"Completed by {bay_id} ({model}) in {elapsed_total}s")
+            _complete_tasklist_item(
+                tasklist_item_id,
+                result_ref=result_ref or f"{bay_id}:landed",
+                notes=f"Completed by {bay_id} ({model}) in {round(time.monotonic() - t_start, 2)}s",
+            )
         eff_team_id = team_id or (bay.get("team_id") or "")
         if eff_team_id and not is_chat_reply and tasklist_item_id is None:
             _advance_team_relay(
