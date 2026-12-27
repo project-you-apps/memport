@@ -1424,9 +1424,9 @@
         <div id="chatMessages" class="scroll"></div>
         <div class="chat-composer">
           <div id="chatMentionChips" style="display:flex;gap:5px;flex-wrap:wrap;align-items:center"></div>
-          <div style="display:flex;gap:6px">
-            <input id="chatInput" type="text" class="grow" placeholder="Chat with the whole room (or @bay to address one pilot directly, /launch to run full pipeline)…" />
-            <button id="chatSendBtn" class="btn-takeoff">Send ▸</button>
+          <div style="display:flex;gap:6px;align-items:flex-end">
+            <textarea id="chatInput" rows="1" class="grow" placeholder="Chat with the whole room (Enter to send · Shift+Enter for new line · @bay to address one pilot · /launch for full pipeline)…" style="min-height:36px;max-height:220px;resize:vertical;overflow-y:auto;line-height:1.45;padding:7px 9px;font-family:var(--sans);font-size:12.5px"></textarea>
+            <button id="chatSendBtn" class="btn-takeoff" style="height:36px">Send ▸</button>
           </div>
         </div>
       </div>
@@ -2768,6 +2768,7 @@
       const chan = state.activeChatChannel || 'ai-newsroom';
       const sender = ($('chatHandle').value || 'Managing Editor').trim();
       inp.value = '';
+      if (typeof autoSizeChatInput === 'function') autoSizeChatInput();
       const res = await api('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -5560,8 +5561,20 @@
     $('schedulesModalCloseBtn').onclick = () => $('schedulesModalBackdrop').classList.remove('open');
     $('schedulesModalDoneBtn').onclick = () => $('schedulesModalBackdrop').classList.remove('open');
     $('schedulesModalBackdrop').onclick = (e) => { if (e.target === $('schedulesModalBackdrop')) $('schedulesModalBackdrop').classList.remove('open'); };
+    function autoSizeChatInput() {
+      const el = $('chatInput');
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = Math.min(220, Math.max(36, el.scrollHeight)) + 'px';
+    }
     $('chatSendBtn').onclick = sendChatRoomMessage;
-    $('chatInput').onkeydown = (e) => { if (e.key === 'Enter') sendChatRoomMessage(); };
+    $('chatInput').oninput = autoSizeChatInput;
+    $('chatInput').onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendChatRoomMessage();
+      }
+    };
     $('chatWrapUpBtn').onclick = () => wrapUpTeam(state.activeChatChannel || 'ai-newsroom');
     $('chatAmbientBtn').onclick = async () => {
       const chan = state.activeChatChannel || 'ai-newsroom';
