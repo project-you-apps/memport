@@ -1943,6 +1943,9 @@
     }
 
     async function launchTeam(teamId) {
+      if (state.data && state.data.membot_ok === false) {
+        if (!confirm('⚠️ Membot 8250 is currently OFFLINE!\n\nFlights will still run using disk reads and save drafts, but new memories will NOT imprint to .cart.npz cartridges until Membot 8250 is started.\n\nLaunch anyway?')) return;
+      }
       const inp = document.querySelector(`input[data-tbrief="${CSS.escape(teamId)}"]`);
       const brief = (inp ? inp.value : (state.teamBriefs[teamId] || '')).trim();
       const principal = ($('chatHandle')?.value || 'Managing Editor').trim();
@@ -3350,6 +3353,9 @@
     }
 
     async function takeoffBay(bayId, mission = '') {
+      if (state.data && state.data.membot_ok === false) {
+        toast('⚠️ Heads up: Membot 8250 is offline — running without cart imprints!');
+      }
       let effMission = (mission || '').trim();
       const staged = (state.baySteerDrafts[bayId] || '').trim();
       if (staged) {
@@ -3358,10 +3364,11 @@
         const inp = document.querySelector(`input[data-fp-note="${bayId}"]`);
         if (inp) inp.value = '';
       }
+      const ctrl = ($('chatHandle')?.value || 'Managing Editor').trim();
       const res = await api(`/api/bay/${encodeURIComponent(bayId)}/takeoff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mission: effMission }),
+        body: JSON.stringify({ mission: effMission, controller: `👤 ${ctrl}` }),
       });
       toast(res.message || (res.ok ? `${bayId} taking off${staged ? ' (+ staged note!)' : ''}!` : 'Takeoff refused'));
       await refreshState();
