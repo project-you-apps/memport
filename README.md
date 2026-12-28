@@ -44,9 +44,9 @@ cp .env.example .env      # Set MEMBOT_API_KEY + MEMBOT_PRINCIPAL (and optional 
 docker compose up --build
 ```
 
-Open **`http://127.0.0.1:8350`** in your browser and click **`🎓 Tour`** (or **`Create Missing Carts`** in the top banner to mint your starter `.cart.npz` cartridges on the spot!).
+Open the clickable **`http://127.0.0.1:8350/?token=…`** URL printed in your terminal/logs (or paste your `MEMPORT_API_TOKEN` from `.env`) and click **`🎓 Tour`** (or **`Create Missing Carts`** in the top banner to mint your starter `.cart.npz` cartridges on the spot!).
 - **Local GPU via Host Ollama:** Keep [Ollama](https://ollama.com) running on your host (`ollama pull qwen2.5:14b`) — Docker automatically connects via `host.docker.internal:11434`. *(No local GPU? Drop free `CF_ACCOUNT_ID` + `CF_API_TOKEN` into `.env` to fly Cloudflare Workers AI scouts immediately!)*
-- **Security by Default:** Membot runs on a private `internal: true` Docker network with zero internet egress and no published host port; Memport binds strictly to `127.0.0.1:8350` (loopback-only).
+- **Security by Default (`v0.9.9` Hardened):** Every `/api/*` and `/mcp` route requires the per-launch auth token (`Authorization: Bearer` / `X-Memport-Token`) with strict `Host`/`Origin`/`Sec-Fetch-Site` anti-CSRF & DNS-rebinding guards; `secret_guard.py` fails closed at startup; `Hold at Gate` is enforced inside `launch_bay_flight()` across every launch path with logged pre-flight clearance (`allow / deny / escalate`); Membot runs air-gapped on a private `internal: true` Docker network; and Memport binds strictly to `127.0.0.1:8350`.
 
 ---
 

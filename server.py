@@ -31,11 +31,14 @@ import argparse
 import base64
 from contextlib import contextmanager
 import html
+import hmac
 import http.client
+from http.cookies import SimpleCookie
 import io
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -45,21 +48,25 @@ import time
 import urllib.error
 import urllib.parse
 
+# Fail-closed security invariant: Memport refuses to start if secret_guard cannot load.
 try:
     import secret_guard as _SECRET_GUARD
-except Exception:
-    _SECRET_GUARD = None
+except Exception as _sg_exc:
+    raise SystemExit(
+        f"FATAL: secret_guard.py failed to load ({_sg_exc}). "
+        "Memport refuses to start without fail-closed credential protection."
+    ) from _sg_exc
 
 
 def _guard_redact(text: str) -> tuple[str, str]:
-    if not text or _SECRET_GUARD is None:
+    if not text:
         return text, ""
     res = _SECRET_GUARD.guard_text(text, mode="redact")
     return res.clean_text, res.summary
 
 
 def _has_secret_credential(text: str) -> bool:
-    if not text or _SECRET_GUARD is None:
+    if not text:
         return False
     return bool(_SECRET_GUARD.has_secrets(text))
 import urllib.request
@@ -126,6 +133,15 @@ DEFAULT_MEMBOT_API_KEY = os.environ.get("MEMBOT_API_KEY", "").strip()
 DEFAULT_MEMBRAINE_URL = os.environ.get("MEMPORT_MEMBRAINE_URL", "http://127.0.0.1:8300/sse")
 DEFAULT_OLLAMA_URL = os.environ.get("MEMPORT_OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_MODEL = os.environ.get("MEMPORT_DEFAULT_MODEL", "gemma4:latest")
+
+# Per-launch API auth token (required on every /api/*, /mcp, /drafts/*, and /feeds/* route)
+_ENV_API_TOKEN = os.environ.get("MEMPORT_API_TOKEN", "").strip()
+MEMPORT_AUTH_TOKEN = _ENV_API_TOKEN or secrets.token_urlsafe(32)
+MEMPORT_AUTH_TOKEN_SOURCE = "env (MEMPORT_API_TOKEN)" if _ENV_API_TOKEN else "ephemeral per-launch"
+MEMPORT_AUTH_PRINCIPAL = os.environ.get("MEMPORT_PRINCIPAL", "").strip() or "Managing Editor"
+ALLOWED_SHARED_DOCS: frozenset[str] = frozenset({"MEMPORT-ROADMAP.md", "PENDING-FEATURES.md", "README.md"})
+ALLOWED_EXTERNAL_EDITORS: frozenset[str] = frozenset({"system", "notepad++", "vscode", "notepad"})
+_SERVER_PORT_ACTIVE = DEFAULT_PORT
 GPU_COOLDOWN_SECONDS = 3.0
 MCP_PROTOCOL_VERSION = "2025-03-26"
 
@@ -670,6 +686,20 @@ CREATE TABLE IF NOT EXISTS draft_meta (
     final_path TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS clearance_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bay_id TEXT NOT NULL,
+    controller TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    gate_armed INTEGER NOT NULL DEFAULT 0,
+    clear_gate_used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_clearance_log_bay ON clearance_log(bay_id, id DESC);
 """
 
 DRAFT_STATUSES: tuple[str, ...] = ("draft", "editing", "reviewed", "final", "published", "archived")
@@ -4623,6 +4653,119 @@ def _advance_team_relay(
         launch_bay_flight(next_bay_id, team_id=team_id, cycle_id=cycle_id, ollama_url=ollama_url)
 
 
+_CLEARANCE_HOOKS: list[Any] = []
+
+
+def register_clearance_hook(hook_fn: Any) -> None:
+    """Register a pre-flight governance hook (e.g. Hestia) returning ('allow'|'deny'|'escalate', reason)."""
+    if callable(hook_fn) and hook_fn not in _CLEARANCE_HOOKS:
+        _CLEARANCE_HOOKS.append(hook_fn)
+
+
+def _log_clearance(
+    bay_id: str,
+    controller: str,
+    trigger: str,
+    decision: str,
+    reason: str,
+    *,
+    gate_armed: bool = False,
+    clear_gate_used: bool = False,
+) -> None:
+    try:
+        with _DB_LOCK, get_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO clearance_log (bay_id, controller, trigger, decision, reason, gate_armed, clear_gate_used, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (bay_id, controller[:60], trigger[:40], decision, reason[:300], 1 if gate_armed else 0, 1 if clear_gate_used else 0, utc_now()),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def evaluate_preflight_clearance(
+    bay_id: str,
+    *,
+    mission: str = "",
+    controller: str = "",
+    trigger: str = "manual",
+    clear_gate: bool = False,
+    confirm_tower: bool = False,
+    override_hold: bool = False,
+) -> tuple[str, str]:
+    """Unified pre-flight governance gate (allow / deny / escalate) run inside launch_bay_flight() for EVERY launch path."""
+    is_tower = False
+    gate_armed = False
+    bay_dict: dict[str, Any] = {"bay_id": bay_id}
+    try:
+        with _DB_LOCK, get_db() as conn:
+            brow = conn.execute("SELECT * FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+            if not brow:
+                _log_clearance(bay_id, controller, trigger, "deny", f"Unknown bay '{bay_id}'")
+                return "deny", f"Bay '{bay_id}' not found."
+            bay_dict = dict(brow)
+            is_tower = bool(brow["is_tower"])
+            gate_armed = bool(brow["hold_gate"])
+    except Exception as exc:
+        _log_clearance(bay_id, controller, trigger, "deny", f"Clearance DB error: {exc}")
+        return "deny", f"Pre-flight clearance check failed: {exc}"
+
+    if is_tower and not confirm_tower:
+        msg = f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
+        _log_clearance(bay_id, controller, trigger, "escalate", msg, gate_armed=gate_armed)
+        return "escalate", msg
+
+    if _GLOBAL_HOLD.is_set() and not override_hold:
+        msg = "Master HOLD ALL is active — release HOLD ALL in the ATC bar to clear takeoffs."
+        _log_clearance(bay_id, controller, trigger, "deny", msg, gate_armed=gate_armed)
+        return "deny", msg
+
+    if gate_armed and not clear_gate:
+        msg = f"🚦 Hold-at-Gate is armed on bay '{bay_id}' ({trigger}) — explicit human clearance (clear_gate=true) required before takeoff."
+        try:
+            with _DB_LOCK, get_db() as conn:
+                conn.execute(
+                    "UPDATE bays SET status = 'HOLDING', ticker = ?, updated_at = ? WHERE bay_id = ? AND status != 'IN_FLIGHT'",
+                    (f"Held at Gate ({trigger}) — awaiting ATC clearance", utc_now(), bay_id),
+                )
+                conn.commit()
+        except Exception:
+            pass
+        append_flight_log(bay_id, "GATE_HOLD", msg, level="WARN")
+        _log_clearance(bay_id, controller, trigger, "escalate", msg, gate_armed=True, clear_gate_used=False)
+        return "escalate", msg
+
+    # External governance hooks (e.g., Hestia pre-flight policy engine)
+    for hook in list(_CLEARANCE_HOOKS):
+        try:
+            h_dec, h_reason = hook(
+                bay=bay_dict,
+                mission=mission,
+                controller=controller,
+                trigger=trigger,
+                clear_gate=clear_gate,
+            )
+            h_dec = str(h_dec or "deny").strip().lower()
+            if h_dec not in ("allow", "deny", "escalate"):
+                h_dec = "deny"
+            if h_dec != "allow":
+                msg = str(h_reason or f"Blocked by pre-flight governance hook ({h_dec}).")
+                append_flight_log(bay_id, "CLEARANCE_" + h_dec.upper(), msg, level="WARN")
+                _log_clearance(bay_id, controller, trigger, h_dec, msg, gate_armed=gate_armed, clear_gate_used=clear_gate)
+                return h_dec, msg
+        except Exception as exc:
+            msg = f"Pre-flight governance hook failed closed: {exc}"
+            _log_clearance(bay_id, controller, trigger, "deny", msg, gate_armed=gate_armed, clear_gate_used=clear_gate)
+            return "deny", msg
+
+    allow_reason = "Gate explicitly cleared by operator" if (gate_armed and clear_gate) else "Pre-flight clearance granted"
+    _log_clearance(bay_id, controller, trigger, "allow", allow_reason, gate_armed=gate_armed, clear_gate_used=clear_gate)
+    return "allow", allow_reason
+
+
 def launch_bay_flight(
     bay_id: str,
     mission: str = "",
@@ -4636,12 +4779,21 @@ def launch_bay_flight(
     upgrade_on_retry: bool = False,
     controller: str = "",
     tasklist_item_id: int | None = None,
+    clear_gate: bool = False,
+    trigger: str = "manual",
 ) -> tuple[bool, str]:
-    if _is_tower_bay(bay_id) and not confirm_tower:
-        return False, f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
-    if _GLOBAL_HOLD.is_set() and not override_hold:
-        return False, "Master HOLD ALL is active — release HOLD ALL in the ATC bar to clear takeoffs."
-    eff_ctrl = (controller or "👤 Managing Editor").strip()[:60]
+    eff_ctrl = (controller or f"👤 {MEMPORT_AUTH_PRINCIPAL}").strip()[:60]
+    decision, reason = evaluate_preflight_clearance(
+        bay_id,
+        mission=mission,
+        controller=eff_ctrl,
+        trigger=trigger,
+        clear_gate=clear_gate,
+        confirm_tower=confirm_tower,
+        override_hold=override_hold,
+    )
+    if decision != "allow":
+        return False, reason
     with _FLIGHTS_LOCK:
         existing = _ACTIVE_FLIGHTS.get(bay_id)
         if existing and existing.is_alive():
@@ -4766,7 +4918,7 @@ def resume_team_gate(team_id: str, ollama_url: str = DEFAULT_OLLAMA_URL) -> tupl
         )
         conn.commit()
     append_flight_log(pending, "GATE_CLEARED", f"ATC cleared Hold-at-Gate for {team['label']}")
-    return launch_bay_flight(pending, team_id=team_id, cycle_id=cid, ollama_url=ollama_url)
+    return launch_bay_flight(pending, team_id=team_id, cycle_id=cid, ollama_url=ollama_url, clear_gate=True, trigger="gate_clear")
 
 
 def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
@@ -4820,7 +4972,7 @@ def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                 conn.commit()
             for bid, tid in claimed_pairs:
                 append_flight_log(bid, "AUTO_CLAIM", f"Self-claimed Job Ticket #{tid}")
-                launch_bay_flight(bid, ticket_id=tid, ollama_url=ollama_url, controller="⚙ Auto-Claim")
+                launch_bay_flight(bid, ticket_id=tid, ollama_url=ollama_url, controller="⚙ Auto-Claim", trigger="auto_claim")
         except Exception:
             pass
 
@@ -5196,7 +5348,7 @@ def _ambient_room_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                         f"3. Do NOT repeat the article title, do NOT emit `[ELABORATE]`/`[ENCOURAGE]` tags, and do NOT pile on kitchen-sink subtopics.\n"
                         f"4. If the point is naturally settled, reply with ONLY `[PASS]` (exact token, no other words) as a respectful nod."
                     )
-                launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url, controller="🤖 Ambient Room")
+                launch_bay_flight(pick["bay_id"], mission=amb_mission, ollama_url=ollama_url, controller="🤖 Ambient Room", trigger="ambient_room")
         except Exception:
             pass
 
@@ -5581,7 +5733,7 @@ def _tasklist_runner_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                         dep = int(it.get("depends_on_seq") or 0)
                         if dep > 0 and dep not in done_seqs:
                             continue
-                        if int(it.get("hold_gate") or 0):
+                        if int(it.get("hold_gate") or 0) == 1:
                             conn.execute(
                                 "UPDATE tasklist_items SET status = 'waiting_gate', updated_at = ? WHERE id = ? AND status = 'pending'",
                                 (now, it["id"]),
@@ -5602,6 +5754,16 @@ def _tasklist_runner_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                                     break
                         if not target_bay:
                             continue
+                        # Respect bay-level Hold-at-Gate unless this step was explicitly gate-cleared (hold_gate == -1)!
+                        step_gate_cleared = int(it.get("hold_gate") or 0) == -1
+                        b_gate_row = conn.execute("SELECT hold_gate FROM bays WHERE bay_id = ?", (target_bay,)).fetchone()
+                        if b_gate_row and int(b_gate_row["hold_gate"] or 0) and not step_gate_cleared:
+                            conn.execute(
+                                "UPDATE tasklist_items SET status = 'waiting_gate', updated_at = ? WHERE id = ? AND status = 'pending'",
+                                (now, it["id"]),
+                            )
+                            gate_notices.append((tid or "ai-newsroom", f"🚦 **Tasklist #{tl['id']} Step {it['seq']} Held at Bay Gate (`{target_bay}`):** `{it['title'][:120]}` — click **Clear Gate** in 📋 Tasklists to launch!"))
+                            continue
                         cur_u = conn.execute(
                             "UPDATE tasklist_items SET status = 'in_flight', assigned_bay = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
                             (target_bay, now, it["id"]),
@@ -5610,11 +5772,11 @@ def _tasklist_runner_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                             claimed_bays_this_tick.add(target_bay)
                             ctrl = "🚨 Hold the Presses" if is_htp else f"📋 Tasklist #{tl['id']}"
                             step_mission = f"[TASKLIST #{tl['id']} · STEP {it['seq']}/{len(items)} · {tl['title']}]\nAssignment: {it['title']}"
-                            launches.append((target_bay, step_mission, tid, int(it["id"]), ctrl))
+                            launches.append((target_bay, step_mission, tid, int(it["id"]), ctrl, step_gate_cleared))
                 conn.commit()
             for ch, msg in gate_notices:
                 post_chat_message(ch, "Flight Control", msg, sender_kind="system")
-            for bid, sm, tid, item_id, ctrl in launches:
+            for bid, sm, tid, item_id, ctrl, step_gate_cleared in launches:
                 ok, err_m = launch_bay_flight(
                     bid,
                     mission=sm,
@@ -5622,6 +5784,8 @@ def _tasklist_runner_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
                     ollama_url=ollama_url,
                     controller=ctrl,
                     tasklist_item_id=item_id,
+                    clear_gate=step_gate_cleared,
+                    trigger="tasklist",
                 )
                 if not ok:
                     with _DB_LOCK, get_db() as conn:
@@ -5901,13 +6065,10 @@ def list_draft_files() -> list[dict[str, Any]]:
         pass
     files: list[Path] = []
     files.extend(sorted(DRAFTS_DIR.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True))
-    roadmap = HERE / "MEMPORT-ROADMAP.md"
-    if roadmap.exists():
-        files.append(roadmap)
-    for pat in ("BRIEF-*.md", "newsroom-*.md", "SESSION-REPORT-*.md", "multiagent-dispatch-*.md"):
-        for p in sorted(TESTBED_DIR.glob(pat), key=lambda x: x.stat().st_mtime, reverse=True):
-            if p not in files:
-                files.append(p)
+    for doc_name in sorted(ALLOWED_SHARED_DOCS):
+        dp = HERE / doc_name
+        if dp.exists() and dp.is_file() and dp not in files:
+            files.append(dp)
     out = []
     for p in files[:45]:
         st = p.stat()
@@ -5961,31 +6122,39 @@ def _rel_draft_path(p: Path) -> str:
 
 
 def _resolve_draft_path(rel_path: str, *, writable_only: bool = False) -> Path | None:
+    """Strictly confine draft reads/writes to Markdown (.md) files inside DRAFTS_DIR (plus explicit ALLOWED_SHARED_DOCS for read-only)."""
     clean = (rel_path or "").replace("\\", "/").lstrip("/")
-    if not clean or ".." in clean:
+    if not clean or ".." in clean or "\x00" in clean:
+        return None
+    parts = [seg for seg in clean.split("/") if seg]
+    # Unconditionally reject dotfiles or hidden path segments (.env, .git, .env.local, etc.)
+    if not parts or any(seg.startswith(".") for seg in parts):
         return None
     stripped = clean[len("memport-proto/"):] if clean.startswith("memport-proto/") else clean
     stripped_drafts = stripped[len("drafts/"):] if stripped.startswith("drafts/") else stripped
-    full: Path | None = None
-    for base, cand in ((DRAFTS_DIR, stripped_drafts), (TESTBED_DIR, clean), (HERE, stripped), (HERE, clean)):
-        p = (base / cand).resolve()
-        try:
-            p.relative_to(base.resolve())
-        except ValueError:
-            continue
-        if p.exists() and p.is_file():
-            full = p
-            break
-    if not full:
-        return None
+
+    # 1. Primary path: strictly inside DRAFTS_DIR and strictly .md
+    cand_draft = (DRAFTS_DIR / stripped_drafts).resolve()
+    try:
+        cand_draft.relative_to(DRAFTS_DIR.resolve())
+        if cand_draft.exists() and cand_draft.is_file() and cand_draft.suffix.lower() == ".md":
+            return cand_draft
+    except ValueError:
+        pass
+
     if writable_only:
-        if full.suffix.lower() != ".md":
-            return None
+        return None
+
+    # 2. Read-only fallback: ONLY explicit allowlisted shared Markdown docs inside HERE
+    if stripped in ALLOWED_SHARED_DOCS:
+        cand_doc = (HERE / stripped).resolve()
         try:
-            full.relative_to(DRAFTS_DIR.resolve())
+            cand_doc.relative_to(HERE.resolve())
+            if cand_doc.exists() and cand_doc.is_file() and cand_doc.suffix.lower() == ".md":
+                return cand_doc
         except ValueError:
-            return None
-    return full
+            pass
+    return None
 
 
 def _is_editable_draft(full: Path) -> bool:
@@ -6129,57 +6298,35 @@ def detect_local_editors() -> list[dict[str, Any]]:
             "available": bool(np_exe),
             "hint": np_exe or "Built-in Windows text editor",
         })
-    out.append({
-        "id": "custom",
-        "label": "Custom Editor Executable…",
-        "path": "",
-        "available": True,
-        "hint": "Enter full path to any editor (e.g., Typora, Obsidian, MarkText, Sublime)",
-    })
     return out
 
 
 def get_editor_settings() -> dict[str, Any]:
     mode = ""
-    custom_path = ""
     try:
         with _DB_LOCK, get_db() as conn:
-            rows = conn.execute(
-                "SELECT k, v FROM kv_settings WHERE k IN ('draft_editor_mode', 'draft_editor_custom_path')"
-            ).fetchall()
-            for r in rows:
-                if r["k"] == "draft_editor_mode":
-                    mode = (r["v"] or "").strip()
-                elif r["k"] == "draft_editor_custom_path":
-                    custom_path = (r["v"] or "").strip()
+            row = conn.execute("SELECT v FROM kv_settings WHERE k = 'draft_editor_mode'").fetchone()
+            if row:
+                raw_m = (row["v"] or "").strip().lower()
+                mode = raw_m if raw_m in ALLOWED_EXTERNAL_EDITORS else ""
     except Exception:
         pass
     return {
         "mode": mode,
-        "custom_path": custom_path,
         "editors": detect_local_editors(),
     }
 
 
-def save_editor_settings(mode: str, custom_path: str = "") -> dict[str, Any]:
+def save_editor_settings(mode: str) -> dict[str, Any]:
     clean_mode = (mode or "").strip().lower()
-    allowed = {"", "system", "notepad++", "vscode", "notepad", "custom"}
-    if clean_mode not in allowed:
-        raise ValueError(f"Unsupported editor mode '{clean_mode}'.")
-    clean_custom = (custom_path or "").strip().strip('"')
-    if clean_mode == "custom" and clean_custom and not Path(clean_custom).is_file():
-        raise ValueError(f"Custom editor executable not found: {clean_custom}")
+    if clean_mode and clean_mode not in ALLOWED_EXTERNAL_EDITORS:
+        raise ValueError(f"Unsupported editor '{clean_mode}'. Allowed server-side editors: {', '.join(sorted(ALLOWED_EXTERNAL_EDITORS))}.")
     now = utc_now()
     with _DB_LOCK, get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('draft_editor_mode', ?, ?)",
             (clean_mode, now),
         )
-        if custom_path is not None:
-            conn.execute(
-                "INSERT OR REPLACE INTO kv_settings (k, v, updated_at) VALUES ('draft_editor_custom_path', ?, ?)",
-                (clean_custom, now),
-            )
         conn.commit()
     return {"ok": True, **get_editor_settings()}
 
@@ -6188,7 +6335,6 @@ def open_draft_external(
     rel_path: str,
     *,
     mode: str = "",
-    custom_path: str = "",
     remember: bool = False,
 ) -> dict[str, Any]:
     clean = (rel_path or "").replace("\\", "/").lstrip("/")
@@ -6197,9 +6343,10 @@ def open_draft_external(
         raise ValueError("Markdown draft not found.")
     cfg = get_editor_settings()
     eff_mode = (mode or "").strip().lower() or cfg["mode"]
-    eff_custom = (custom_path or "").strip().strip('"') or cfg["custom_path"]
     if not eff_mode:
         return {"ok": False, "needs_choice": True, "rel_path": clean, **cfg}
+    if eff_mode not in ALLOWED_EXTERNAL_EDITORS:
+        raise ValueError(f"Editor '{eff_mode}' is not on the server-side allowlist ({', '.join(sorted(ALLOWED_EXTERNAL_EDITORS))}).")
     editors_by_id = {e["id"]: e for e in cfg["editors"]}
     if eff_mode == "system":
         if os.name == "nt":
@@ -6209,11 +6356,6 @@ def open_draft_external(
         else:
             subprocess.Popen(["xdg-open", str(full)], close_fds=True)
         chosen_label = "System Default"
-    elif eff_mode == "custom":
-        if not eff_custom or not Path(eff_custom).is_file():
-            raise ValueError(f"Custom editor executable not found: {eff_custom or '(empty)'}")
-        subprocess.Popen([str(Path(eff_custom)), str(full)], close_fds=True)
-        chosen_label = Path(eff_custom).name
     elif eff_mode in editors_by_id:
         ed = editors_by_id[eff_mode]
         exe = ed.get("path") or ""
@@ -6224,7 +6366,7 @@ def open_draft_external(
     else:
         raise ValueError(f"Unknown editor mode: {eff_mode}")
     if remember:
-        save_editor_settings(eff_mode, eff_custom)
+        save_editor_settings(eff_mode)
     return {
         "ok": True,
         "rel_path": clean,
@@ -6896,9 +7038,10 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.9.6",
+        "version": "0.9.9",
+        "auth_principal": MEMPORT_AUTH_PRINCIPAL,
         "draft_statuses": list(DRAFT_STATUSES),
-        "secret_guard_enabled": _SECRET_GUARD is not None,
+        "secret_guard_enabled": True,
         "latest_dm": latest_dm,
         "unread_dms": unread_dms,
         "ambient_rooms": ambient_rooms,
@@ -6994,7 +7137,14 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
             elif tname == "memport_takeoff":
                 fp = args.get("fuel_preset") or None
                 np_ov = resolve_fuel_tokens(fp, None)[1] if fp else None
-                ok, msg = launch_bay_flight(str(args["bay_id"]), mission=str(args.get("mission", "")), num_predict_override=np_ov)
+                ok, msg = launch_bay_flight(
+                    str(args["bay_id"]),
+                    mission=str(args.get("mission", "")),
+                    num_predict_override=np_ov,
+                    controller=f"🛰 MCP ({MEMPORT_AUTH_PRINCIPAL})",
+                    clear_gate=bool(args.get("clear_gate", False)),
+                    trigger="mcp",
+                )
                 out = {"ok": ok, "message": msg}
             elif tname == "memport_send_cue":
                 to_a = str(args["to_agent"]).strip()
@@ -7071,6 +7221,8 @@ class MemportHandler(BaseHTTPRequestHandler):
         pass
 
     def _send_json(self, obj: Any, status: int = 200, close_conn: bool = False) -> None:
+        if status in (401, 403) and getattr(self, "command", "") == "POST":
+            self._drain_small_body()
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -7082,17 +7234,106 @@ class MemportHandler(BaseHTTPRequestHandler):
         if close_conn:
             self.close_connection = True
 
-    def _send_html(self, content: str, status: int = 200) -> None:
+    def _send_html(self, content: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         raw = content.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for hk, hv in (extra_headers or {}).items():
+            self.send_header(hk, hv)
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         self.wfile.write(raw)
 
+    def _is_valid_loopback_host(self, host_hdr: str) -> bool:
+        h = (host_hdr or "").strip().lower()
+        if not h:
+            return False
+        if h.startswith("[::1]"):
+            rest = h[5:]
+            return rest == "" or (rest.startswith(":") and rest[1:].isdigit())
+        if ":" in h:
+            name, port = h.rsplit(":", 1)
+            if not port.isdigit():
+                return False
+        else:
+            name = h
+        return name in ("127.0.0.1", "localhost")
+
+    def _check_host_and_origin(self) -> bool:
+        """Reject DNS-rebinding (non-loopback Host) and cross-origin browser CSRF requests."""
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not self._is_valid_loopback_host(host_hdr):
+            self._send_json({"error": "Forbidden: non-localhost Host header rejected (DNS-rebinding guard)."}, 403, close_conn=True)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            o_parsed = urllib.parse.urlparse(origin)
+            o_host = (o_parsed.hostname or "").lower()
+            o_port = o_parsed.port or (443 if o_parsed.scheme == "https" else 80)
+            req_port = int(host_hdr.rsplit(":", 1)[1]) if (":" in host_hdr and host_hdr.rsplit(":", 1)[1].isdigit()) else _SERVER_PORT_ACTIVE
+            if o_parsed.scheme != "http" or o_host not in ("127.0.0.1", "localhost", "::1") or o_port != req_port:
+                self._send_json({"error": "Forbidden: cross-origin browser request rejected."}, 403, close_conn=True)
+                return False
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            self._send_json({"error": f"Forbidden: cross-site fetch rejected (Sec-Fetch-Site={sfs})."}, 403, close_conn=True)
+            return False
+        return True
+
+    def _extract_supplied_token(self, qs: dict[str, list[str]] | None = None, *, allow_query: bool = False) -> str:
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        hdr_tok = (self.headers.get("X-Memport-Token") or "").strip()
+        if hdr_tok:
+            return hdr_tok
+        cookie_raw = self.headers.get("Cookie") or ""
+        if cookie_raw:
+            try:
+                c = SimpleCookie()
+                c.load(cookie_raw)
+                if "memport_token" in c:
+                    return (c["memport_token"].value or "").strip()
+            except Exception:
+                pass
+        if allow_query and qs:
+            qtok = (qs.get("token", [""])[0] or "").strip()
+            if qtok:
+                return qtok
+        return ""
+
+    def _require_auth(self, qs: dict[str, list[str]] | None = None) -> bool:
+        supplied = self._extract_supplied_token(qs, allow_query=False)
+        if not supplied or not hmac.compare_digest(supplied, MEMPORT_AUTH_TOKEN):
+            self._send_json(
+                {
+                    "error": "Unauthorized: missing or invalid Memport auth token. Provide Authorization: Bearer <token> or X-Memport-Token (or open the tokenized URL printed at startup).",
+                    "auth_required": True,
+                },
+                401,
+                close_conn=True,
+            )
+            return False
+        return True
+
+    def _authenticated_caller(self, path: str = "") -> str:
+        if path in ("/mcp", "/api/mcp"):
+            return f"🛰 MCP ({MEMPORT_AUTH_PRINCIPAL})"
+        return MEMPORT_AUTH_PRINCIPAL
+
+    def do_OPTIONS(self) -> None:
+        if not self._check_host_and_origin():
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _read_json_body(self) -> dict[str, Any]:
+        self._body_drained = True
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
@@ -7104,20 +7345,42 @@ class MemportHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self) -> None:
+        if not self._check_host_and_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        # Minimal unauthenticated liveness probe for Docker HEALTHCHECK (zero state or secrets exposed)
+        if path == "/health":
+            self._send_json({"ok": True, "service": "memport", "time": utc_now()})
+            return
 
         if path in ("/", "/index.html"):
             idx = HERE / "index.html"
             if not idx.exists():
                 self._send_html("<h1>Proto-Memport index.html missing</h1>", 500)
                 return
-            self._send_html(idx.read_text(encoding="utf-8"))
+            extra_hdrs: dict[str, str] = {}
+            qtok = (qs.get("token", [""])[0] or "").strip()
+            if qtok and hmac.compare_digest(qtok, MEMPORT_AUTH_TOKEN):
+                extra_hdrs["Set-Cookie"] = f"memport_token={MEMPORT_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Strict"
+            self._send_html(idx.read_text(encoding="utf-8"), extra_headers=extra_hdrs)
+            return
+
+        # Every /api/*, /drafts/*, /feed.xml, and /feeds/* route requires per-launch auth token
+        if not self._require_auth(qs):
             return
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.6", "secret_guard": _SECRET_GUARD is not None, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.9", "secret_guard": True, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            return
+
+        if path == "/api/clearance-log":
+            limit = min(100, max(1, int(qs.get("limit", ["40"])[0])))
+            with _DB_LOCK, get_db() as conn:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM clearance_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+            self._send_json({"ok": True, "clearances": rows, "count": len(rows)})
             return
 
         if path == "/api/tasklists":
@@ -7267,10 +7530,6 @@ class MemportHandler(BaseHTTPRequestHandler):
 
         if path == "/api/models":
             self._send_json({"models": list_ollama_models(force=True)})
-            return
-
-        if path in ("/health", "/api/health"):
-            self._send_json({"ok": True, "service": "memport", "time": utc_now()})
             return
 
         if path == "/api/state":
@@ -7424,11 +7683,47 @@ class MemportHandler(BaseHTTPRequestHandler):
 
         self._send_json({"error": f"Unknown GET route: {path}"}, 404)
 
+    def _drain_small_body(self, max_bytes: int = 65536) -> None:
+        if getattr(self, "_body_drained", False):
+            return
+        self._body_drained = True
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if 0 < length <= max_bytes:
+                self.rfile.read(length)
+        except Exception:
+            pass
+
     def do_POST(self) -> None:
+        if not self._check_host_and_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        # POST /api/auth/session — Exchange valid token for HttpOnly SameSite=Strict cookie (for UI unlock modal)
+        if path == "/api/auth/session":
+            body = self._read_json_body()
+            supplied = str(body.get("token") or "").strip() or self._extract_supplied_token(qs)
+            if not supplied or not hmac.compare_digest(supplied, MEMPORT_AUTH_TOKEN):
+                self._send_json({"ok": False, "error": "Invalid auth token"}, 401, close_conn=True)
+                return
+            raw = json.dumps({"ok": True, "principal": MEMPORT_AUTH_PRINCIPAL}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Set-Cookie", f"memport_token={MEMPORT_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
+        if not self._require_auth(qs):
+            return
         body = self._read_json_body()
         now = utc_now()
+        auth_caller = self._authenticated_caller(path)
 
         # POST /mcp (and /api/mcp) — Native Streamable-HTTP MCP server for Antigravity Desktop, Claude Code, and trusted agents!
         if path in ("/mcp", "/api/mcp"):
@@ -7532,18 +7827,17 @@ class MemportHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": str(exc)}, 400)
             return
 
-        # POST /api/settings/editor — Save preferred external Markdown editor (system / notepad++ / vscode / notepad / custom)
+        # POST /api/settings/editor — Save preferred external Markdown editor (strict server-side allowlist: system / notepad++ / vscode / notepad)
         if path == "/api/settings/editor":
             mode_val = str(body.get("mode") or "")
-            custom_val = str(body.get("custom_path") or "")
             try:
-                res = save_editor_settings(mode_val, custom_val)
+                res = save_editor_settings(mode_val)
                 self._send_json(res)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
             return
 
-        # POST /api/drafts/open-external — Open a local Markdown draft in user's preferred desktop editor (loopback-only!)
+        # POST /api/drafts/open-external — Open a local Markdown draft in a server-allowlisted desktop editor (authenticated + loopback-only!)
         if path == "/api/drafts/open-external":
             client_ip = (self.client_address[0] or "").strip()
             if client_ip not in ("127.0.0.1", "::1", "localhost"):
@@ -7557,7 +7851,6 @@ class MemportHandler(BaseHTTPRequestHandler):
                 res = open_draft_external(
                     rel_p,
                     mode=str(body.get("mode") or ""),
-                    custom_path=str(body.get("custom_path") or ""),
                     remember=bool(body.get("remember", False)),
                 )
                 self._send_json(res)
@@ -8157,7 +8450,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                     raw_items=body.get("items") if isinstance(body.get("items"), list) else None,
                     priority=int(body.get("priority") or 1),
                     is_htp=bool(body.get("is_htp", False)),
-                    created_by=str(body.get("created_by") or body.get("controller") or "Managing Editor"),
+                    created_by=auth_caller,
                     auto_start=bool(body.get("auto_start", True)),
                 )
                 self._send_json({"ok": True, "tasklist": tl}, 201)
@@ -8191,11 +8484,11 @@ class MemportHandler(BaseHTTPRequestHandler):
             item_id = int(m_tlg.group(1))
             with _DB_LOCK, get_db() as conn:
                 conn.execute(
-                    "UPDATE tasklist_items SET hold_gate = 0, status = 'pending', updated_at = ? WHERE id = ? AND status = 'waiting_gate'",
+                    "UPDATE tasklist_items SET hold_gate = -1, status = 'pending', updated_at = ? WHERE id = ? AND status = 'waiting_gate'",
                     (now, item_id),
                 )
                 conn.commit()
-            self._send_json({"ok": True, "item_id": item_id, "status": "pending"})
+            self._send_json({"ok": True, "item_id": item_id, "status": "pending", "gate_cleared_by": auth_caller})
             return
 
         # POST /api/team/<team_id>/launch — launch a full Team cycle
@@ -8203,7 +8496,7 @@ class MemportHandler(BaseHTTPRequestHandler):
         if m_tl:
             tid = urllib.parse.unquote(m_tl.group(1))
             brief = str(body.get("brief", "")).strip()
-            principal = str(body.get("principal", "")).strip() or "Managing Editor"
+            principal = auth_caller
             fp = body.get("fuel_preset")
             np_raw = body.get("num_predict")
             np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
@@ -8658,9 +8951,11 @@ class MemportHandler(BaseHTTPRequestHandler):
                 override_hold=bool(body.get("override_hold", False)),
                 confirm_tower=confirm_tower,
                 upgrade_on_retry=bool(body.get("upgrade_on_retry", False)),
-                controller=str(body.get("controller") or "👤 Managing Editor"),
+                controller=f"👤 {auth_caller}",
+                clear_gate=bool(body.get("clear_gate", False)),
+                trigger="manual",
             )
-            self._send_json({"ok": ok, "bay_id": bay_id, "message": msg}, 202 if ok else 409)
+            self._send_json({"ok": ok, "bay_id": bay_id, "message": msg, "requires_gate_clear": (not ok and "Hold-at-Gate" in msg)}, 202 if ok else 409)
             return
 
         # POST /api/bay/<bay_id>/refuel-retry — 1-click Fuel bump (brief->standard->feature->deep) & relaunch after FUEL_CAP!
@@ -8689,7 +8984,9 @@ class MemportHandler(BaseHTTPRequestHandler):
                 mission=retry_mission,
                 num_predict_override=target_tok,
                 override_hold=bool(body.get("override_hold", False)),
-                controller=str(body.get("controller") or "👤 Managing Editor"),
+                controller=f"👤 {auth_caller}",
+                clear_gate=bool(body.get("clear_gate", False)),
+                trigger="refuel_retry",
             )
             self._send_json(
                 {
@@ -8834,7 +9131,7 @@ class MemportHandler(BaseHTTPRequestHandler):
 
         # POST /api/tickets — post a new Job Ticket
         if path == "/api/tickets":
-            created_by = str(body.get("created_by", "managing-editor")).strip() or "managing-editor"
+            created_by = auth_caller
             capability = str(body.get("capability", "any")).strip().lower() or "any"
             condition = str(body.get("condition", "green")).strip().lower()
             if condition not in VALID_CONDITIONS:
@@ -9085,6 +9382,10 @@ class MemportHandler(BaseHTTPRequestHandler):
         self._send_json({"error": f"Unknown POST route: {path}"}, 404)
 
     def do_DELETE(self) -> None:
+        if not self._check_host_and_origin():
+            return
+        if not self._require_auth():
+            return
         parsed = urllib.parse.urlparse(self.path)
         m_sdel = re.match(r"^/api/schedules/(\d+)$", parsed.path)
         if m_sdel:
@@ -9161,6 +9462,8 @@ def main() -> int:
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
     args = parser.parse_args()
 
+    global _SERVER_PORT_ACTIVE
+    _SERVER_PORT_ACTIVE = args.port
     BRIDGE.url = args.membot_url
     init_db(DB_PATH)
     threading.Thread(target=_auto_claim_loop, args=(args.ollama_url,), daemon=True, name="auto-claim").start()
@@ -9169,8 +9472,12 @@ def main() -> int:
     threading.Thread(target=_tasklist_runner_loop, args=(args.ollama_url,), daemon=True, name="tasklist-runner").start()
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
-    print(f"Proto-Memport v0.9.6 ATC listening on http://{args.host}:{args.port}", flush=True)
-    print(f"  Native MCP : http://{args.host}:{args.port}/mcp", flush=True)
+    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
+    print(f"Proto-Memport v0.9.9 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"  Open URL   : http://{display_host}:{args.port}/?token={MEMPORT_AUTH_TOKEN}", flush=True)
+    print(f"  Auth Token : {MEMPORT_AUTH_TOKEN_SOURCE} (required on /api/* & /mcp via Authorization: Bearer)", flush=True)
+    print(f"  Security   : fail-closed secret_guard=ON · Host/Origin guard=ON · Gate enforced inside launch_bay_flight", flush=True)
+    print(f"  Native MCP : http://{display_host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)
     print(f"  Cloudflare : {'CONFIGURED' if cf_configured() else 'ready (set CF_ACCOUNT_ID + CF_API_TOKEN)'}", flush=True)

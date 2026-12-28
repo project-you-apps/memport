@@ -1957,6 +1957,28 @@
     </div>
   </div>
 
+  <!-- PER-LAUNCH AUTH TOKEN UNLOCK MODAL (v0.9.9 SECURITY HARDENING) -->
+  <div id="authModalBackdrop" class="modal-backdrop" aria-modal="true" role="dialog" style="z-index:9999">
+    <div class="modal-card" style="width:min(460px,95vw);border-color:var(--cyan);box-shadow:0 24px 64px rgba(0,0,0,.85)">
+      <div class="modal-hdr" style="color:#e0f2fe">
+        <span>🔐 Memport Access Token Required</span>
+      </div>
+      <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
+        <div style="font-size:12px;color:#cbd5e1;line-height:1.5">
+          Every Memport API &amp; MCP route requires the per-launch access token printed in your server terminal (or <code>MEMPORT_API_TOKEN</code> in <code>.env</code>) to block cross-origin browser attacks.
+        </div>
+        <div style="font-size:11px;color:var(--muted)">
+          Tip: Opening the clickable <code>http://127.0.0.1:8350/?token=…</code> link printed at startup unlocks automatically.
+        </div>
+        <input id="authTokenInput" type="password" style="width:100%;font-family:var(--mono)" placeholder="Paste Memport auth token…" autocomplete="off" />
+        <div id="authModalErr" style="font-size:11px;color:var(--red);display:none"></div>
+      </div>
+      <div class="modal-ftr">
+        <button id="authUnlockBtn" class="btn-xs btn-takeoff" style="margin-left:auto">🔓 Unlock Flight Deck</button>
+      </div>
+    </div>
+  </div>
+
   <!-- EXTERNAL MARKDOWN EDITOR CHOOSER MODAL -->
   <div id="editorChoiceBackdrop" class="modal-backdrop" aria-modal="true" role="dialog">
     <div class="modal-card" style="width:min(540px,96vw);border-color:var(--cyan);box-shadow:0 18px 48px rgba(0,0,0,.7),0 0 24px rgba(56,189,248,.22)">
@@ -2058,11 +2080,75 @@
       $('clockPill').textContent = new Date().toLocaleTimeString([], { hour12: false });
     }, 1000);
 
+    const MEMPORT_TOKEN_KEY = 'memport_auth_token_v1';
+    function getMemportToken() {
+      try { return sessionStorage.getItem(MEMPORT_TOKEN_KEY) || ''; } catch (_) { return ''; }
+    }
+    function setMemportToken(tok) {
+      try {
+        if (tok) sessionStorage.setItem(MEMPORT_TOKEN_KEY, tok);
+        else sessionStorage.removeItem(MEMPORT_TOKEN_KEY);
+      } catch (_) {}
+    }
+    // Bootstrap per-launch token from ?token=... URL on startup & immediately scrub it from the browser address bar!
+    (() => {
+      try {
+        const sp = new URLSearchParams(window.location.search);
+        const qtok = (sp.get('token') || '').trim();
+        if (qtok) {
+          setMemportToken(qtok);
+          sp.delete('token');
+          const cleanUrl = window.location.pathname + (sp.toString() ? `?${sp.toString()}` : '') + window.location.hash;
+          window.history.replaceState({}, '', cleanUrl);
+        }
+      } catch (_) {}
+    })();
+
+    function showAuthModal(msg = '') {
+      const bd = $('authModalBackdrop');
+      if (!bd) return;
+      const err = $('authModalErr');
+      if (err) {
+        err.textContent = msg || '';
+        err.style.display = msg ? 'block' : 'none';
+      }
+      bd.classList.add('open');
+      setTimeout(() => $('authTokenInput')?.focus(), 40);
+    }
+
+    async function submitAuthToken() {
+      const tok = ($('authTokenInput')?.value || '').trim();
+      if (!tok) return showAuthModal('Please paste the Memport auth token printed in your terminal.');
+      const r = await fetch('/api/auth/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Memport-Token': tok },
+        body: JSON.stringify({ token: tok }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        return showAuthModal(data.error || 'Invalid token — check the startup URL in your terminal.');
+      }
+      setMemportToken(tok);
+      $('authTokenInput').value = '';
+      $('authModalBackdrop')?.classList.remove('open');
+      toast('🔓 Memport Flight Deck unlocked!');
+      await refreshState(true);
+    }
+
     async function api(path, opts = {}) {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 15000);
       try {
-        const res = await fetch(path, { ...opts, signal: ctrl.signal });
+        const hdrs = { ...(opts.headers || {}) };
+        const tok = getMemportToken();
+        if (tok && !hdrs['X-Memport-Token'] && !hdrs['Authorization']) {
+          hdrs['X-Memport-Token'] = tok;
+        }
+        const res = await fetch(path, { ...opts, headers: hdrs, signal: ctrl.signal });
+        if (res.status === 401) {
+          showAuthModal('');
+          return { ok: false, auth_required: true, error: 'Unauthorized — enter Memport access token.' };
+        }
         return await res.json();
       } finally {
         clearTimeout(timer);
@@ -3570,11 +3656,20 @@
         if (inp) inp.value = '';
       }
       const ctrl = ($('chatHandle')?.value || 'Managing Editor').trim();
-      const res = await api(`/api/bay/${encodeURIComponent(bayId)}/takeoff`, {
+      let res = await api(`/api/bay/${encodeURIComponent(bayId)}/takeoff`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mission: effMission, controller: `👤 ${ctrl}` }),
       });
+      if (!res.ok && res.requires_gate_clear) {
+        if (confirm(`🚦 Hold-at-Gate Armed on ${bayId}:\n\n${res.message}\n\nClear this gate and launch the flight now?`)) {
+          res = await api(`/api/bay/${encodeURIComponent(bayId)}/takeoff`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mission: effMission, controller: `👤 ${ctrl}`, clear_gate: true }),
+          });
+        }
+      }
       toast(res.message || (res.ok ? `${bayId} taking off${staged ? ' (+ staged note!)' : ''}!` : 'Takeoff refused'));
       await refreshState();
     }
@@ -4824,16 +4919,7 @@
             </div>
           </label>
         `).join('')}
-        <div id="editorCustomPathRow" style="display:${curMode === 'custom' ? 'block' : 'none'};padding:4px 2px">
-          <label style="display:block;font-size:11px;color:var(--muted);margin-bottom:4px">Custom Editor Executable Path (.exe / binary)</label>
-          <input id="editorCustomPathInput" type="text" style="width:100%" value="${esc(customVal)}" placeholder="e.g. C:\\Program Files\\Notepad++\\notepad++.exe" />
-        </div>
       `;
-      $('editorChoiceBody').querySelectorAll('input[name="draftEditorPick"]').forEach(inp => {
-        inp.onchange = () => {
-          $('editorCustomPathRow').style.display = inp.value === 'custom' ? 'block' : 'none';
-        };
-      });
       $('editorChoiceOpenBtn').style.display = state.editorModalTargetRel ? '' : 'none';
       $('editorChoiceBackdrop').classList.add('open');
     }
@@ -4845,7 +4931,6 @@
         body: JSON.stringify({
           path: rel,
           mode: opts.mode || '',
-          custom_path: opts.custom_path || '',
           remember: !!opts.remember,
         }),
       });
@@ -6341,15 +6426,16 @@
     $('feedsModalCloseBtn').onclick = closeFeedsModal;
     $('feedsModalDoneBtn').onclick = closeFeedsModal;
     $('feedsModalBackdrop').onclick = (e) => { if (e.target === $('feedsModalBackdrop')) closeFeedsModal(); };
+    if ($('authUnlockBtn')) $('authUnlockBtn').onclick = submitAuthToken;
+    if ($('authTokenInput')) $('authTokenInput').onkeydown = (e) => { if (e.key === 'Enter') submitAuthToken(); };
     $('editorChoiceCloseBtn').onclick = closeEditorChoiceModal;
     $('editorChoiceBackdrop').onclick = (e) => { if (e.target === $('editorChoiceBackdrop')) closeEditorChoiceModal(); };
     $('editorChoiceSaveOnlyBtn').onclick = async () => {
       const picked = document.querySelector('input[name="draftEditorPick"]:checked')?.value || 'system';
-      const customPath = ($('editorCustomPathInput')?.value || '').trim();
       const r = await api('/api/settings/editor', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: picked, custom_path: customPath }),
+        body: JSON.stringify({ mode: picked }),
       });
       if (!r.ok) return toast(r.error || 'Could not save editor preference');
       toast(`✓ Saved external editor preference: ${picked}`);
@@ -6357,12 +6443,11 @@
     };
     $('editorChoiceOpenBtn').onclick = async () => {
       const picked = document.querySelector('input[name="draftEditorPick"]:checked')?.value || 'system';
-      const customPath = ($('editorCustomPathInput')?.value || '').trim();
       const remember = !!$('editorRememberChk')?.checked;
       const targetRel = state.editorModalTargetRel || state.lastOpenedDraftRel;
       closeEditorChoiceModal();
       if (!targetRel) return;
-      await launchExternalDraft(targetRel, { mode: picked, custom_path: customPath, remember });
+      await launchExternalDraft(targetRel, { mode: picked, remember });
     };
     window.addEventListener('focus', async () => {
       if (!state.externalEditPendingReload || state.draftEditMode || !state.lastOpenedDraftRel) return;
