@@ -157,3 +157,22 @@ Because Memport already exposes a clean local REST API (`GET /api/state`, `POST 
 - Press a real physical glowing red key for **`🚨 Hold the Presses!`** or **`⏸ HOLD ALL`**!
 - Watch `AI Newsroom` or `Polymath Colloquium` bays pulse blue on physical keys while you work in another window, and glance at live Cloudflare neuron / Claude / Gemini quotas without switching tabs.
 - Unmistakable visual signature for demos and power-user ergonomics — true **Tactile Mission Control** in both software and hardware.
+
+---
+
+## CC-15 · ATC Approach Radar, Two-Tier Surface Architecture & Voice Callsigns *(Added Dec 27, 2026 — Concept / Future Design)*
+An original visual instrument born directly from Memport's Air Traffic Control metaphor — designed to sit alongside the Expandable Bay Pad inside the **calm, Apple-like visual studio surface**, never cluttering or replacing the deep control panel:
+
+### 1. Two-Tier Front-End Surface Model ("Calm Visual Studio" ↔ "Deep Control Panel")
+- **Surface 1 · Visual Studio (Default Calm / Consumer-Friendly Screen):** Clean, high-glanceability instruments — the **ATC Approach Radar**, the **Expandable Flight Bay Pad** (with toggleable **Menagerie vs. Clean ATC Callsign** badges for creator vs. enterprise skins), **Drafts / Editorial Desk**, and **Chat Room**. Keeps everyday monitoring effortless and approachable.
+- **Surface 2 · Deep Control Panel (Full Flight Deck Tab):** One click away whenever the operator wants hands-on, nitty-gritty engineering control (Floating Palettes, per-bay tool allowlists, Memory Aperture, Fuel presets, Cloudflare 6-Signal Dispatch, Tasklists, Raw Cart Search, and Step Trails).
+
+### 2. The ATC Approach Radar Instrument (Semantic Distance-to-Landing)
+An interactive, glanceable circular radar scope (companion to the Bay Pad & future Hot Stack radar view):
+- **Radius = Remaining Workload:** The more tasks or pipeline steps an agent still has queued, the farther out its blip sits on the outer range rings. As it completes steps, its blip glides inward toward the center tarmac until it finishes and **lands**!
+- **Orbiting Holding Pattern:** Bays paused at **`🚦 Hold at Gate`** or waiting on the GPU queue (`HOLDING_GPU`) gently orbit their ring in amber until cleared — instantly distinguishable from airborne progress.
+- **Alert & Team Geometry:** Team bays cluster cleanly by compass quadrant (`AI Newsroom`, `Polymath`, `Solo`), labeled with crisp aerospace callsigns (`B01 BAY`, `B02 AXT`, `B03 JRN`), with crimson `MAYDAY` blips on `ERROR`.
+- **Calm, Interactive Pacing:** Slow, restrained phosphor sweep (**~6–10 seconds per full rotation**, resting completely still when all bays are `IDLE` and honoring `prefers-reduced-motion`) so operators can calmly read and **click blips directly** to inspect status, steer, or clear gates — zero distracting arcade strobe.
+
+### 3. Long-Term Delight: Local Voice ATC Callsigns (Pairs with Local Whisper / Kokoro TTS)
+Once Memport's 100% local push-to-talk Whisper + Kokoro TTS voice layer lands, operators can literally address agents on the Approach Radar by callsign — *"Tower to Bay, clear gate and climb to Feature 3K — over!"* — turning the ATC metaphor into a genuinely joyful, hands-free workflow (and an unforgettable live product demo).
