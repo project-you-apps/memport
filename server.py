@@ -141,11 +141,12 @@ DEFAULT_MODEL = os.environ.get("MEMPORT_DEFAULT_MODEL", "gemma4:latest")
 #   - Agent token (MCP / automated agents): read state/drafts, post/claim tickets, send cues, launch ungated bays;
 #     CANNOT clear Hold-at-Gate, weaken hold_gate/local_only, toggle HOLD ALL, or mutate hangar/bay/editor config.
 _ENV_OPERATOR_TOKEN = (os.environ.get("MEMPORT_OPERATOR_TOKEN") or os.environ.get("MEMPORT_API_TOKEN") or "").strip()
+_LEGACY_API_TOKEN_PROMOTED = bool(not os.environ.get("MEMPORT_OPERATOR_TOKEN", "").strip() and os.environ.get("MEMPORT_API_TOKEN", "").strip())
 MEMPORT_OPERATOR_TOKEN = _ENV_OPERATOR_TOKEN or secrets.token_urlsafe(32)
 MEMPORT_AUTH_TOKEN = MEMPORT_OPERATOR_TOKEN  # backwards-compatible internal alias
 MEMPORT_OPERATOR_TOKEN_SOURCE = (
     "env (MEMPORT_OPERATOR_TOKEN)" if os.environ.get("MEMPORT_OPERATOR_TOKEN", "").strip()
-    else ("env (MEMPORT_API_TOKEN)" if os.environ.get("MEMPORT_API_TOKEN", "").strip() else "ephemeral per-launch")
+    else ("env (LEGACY MEMPORT_API_TOKEN — migrate!)" if _LEGACY_API_TOKEN_PROMOTED else "ephemeral per-launch")
 )
 _ENV_AGENT_TOKEN = os.environ.get("MEMPORT_AGENT_TOKEN", "").strip()
 if _ENV_AGENT_TOKEN and hmac.compare_digest(_ENV_AGENT_TOKEN, MEMPORT_OPERATOR_TOKEN):
@@ -157,10 +158,54 @@ MEMPORT_AGENT_TOKEN = _ENV_AGENT_TOKEN or secrets.token_urlsafe(32)
 while hmac.compare_digest(MEMPORT_AGENT_TOKEN, MEMPORT_OPERATOR_TOKEN):
     MEMPORT_AGENT_TOKEN = secrets.token_urlsafe(32)
 MEMPORT_AGENT_TOKEN_SOURCE = "env (MEMPORT_AGENT_TOKEN)" if _ENV_AGENT_TOKEN else "ephemeral per-launch"
+MEMPORT_TOKEN_FILE = Path(os.environ["MEMPORT_TOKEN_FILE"]).resolve() if os.environ.get("MEMPORT_TOKEN_FILE") else (DB_PATH.parent / ".memport-tokens.json")
 MEMPORT_AUTH_PRINCIPAL = os.environ.get("MEMPORT_PRINCIPAL", "").strip() or "Managing Editor"
 MEMPORT_AGENT_PRINCIPAL = os.environ.get("MEMPORT_AGENT_PRINCIPAL", "").strip() or "Automated Agent"
 ALLOWED_SHARED_DOCS: frozenset[str] = frozenset({"MEMPORT-ROADMAP.md", "PENDING-FEATURES.md", "README.md"})
 ALLOWED_EXTERNAL_EDITORS: frozenset[str] = frozenset({"system", "notepad++", "vscode", "notepad"})
+
+
+def write_runtime_token_file(display_host: str, port: int) -> Path:
+    """Persist runtime Operator & Agent tokens to an owner-only (0600) local file instead of stdout/Docker logs."""
+    MEMPORT_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {
+            "version": "0.9.11",
+            "written_at": utc_now(),
+            "pid": os.getpid(),
+            "operator_url": f"http://{display_host}:{port}/?token={MEMPORT_OPERATOR_TOKEN}",
+            "operator_token": MEMPORT_OPERATOR_TOKEN,
+            "operator_source": MEMPORT_OPERATOR_TOKEN_SOURCE,
+            "agent_token": MEMPORT_AGENT_TOKEN,
+            "agent_source": MEMPORT_AGENT_TOKEN_SOURCE,
+            "mcp_endpoint": f"http://{display_host}:{port}/mcp",
+        },
+        indent=2,
+    ).encode("utf-8")
+    if os.name != "nt":
+        fd = os.open(str(MEMPORT_TOKEN_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(MEMPORT_TOKEN_FILE, 0o600)
+        except Exception:
+            pass
+    else:
+        MEMPORT_TOKEN_FILE.write_bytes(payload)
+        user_acct = (os.environ.get("USERNAME") or "").strip()
+        if user_acct:
+            try:
+                subprocess.run(
+                    ["icacls", str(MEMPORT_TOKEN_FILE), "/inheritance:r", "/grant:r", f"{user_acct}:(R,W)"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
+    return MEMPORT_TOKEN_FILE
 _SERVER_PORT_ACTIVE = DEFAULT_PORT
 GPU_COOLDOWN_SECONDS = 3.0
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -6468,10 +6513,8 @@ def _is_safe_href(val: str) -> str:
 
 
 def _is_safe_img_src(val: str) -> str:
+    """Only allow local Memport /drafts/ images (blocks arbitrary https: image beacons from LLM/RSS drafts)."""
     s = re.sub(r"[\x00-\x20\x7f]+", "", (val or "")).strip()
-    low = s.lower()
-    if low.startswith("https://"):
-        return s
     if s.startswith("/drafts/") and ".." not in s and "\\" not in s:
         return s
     return ""
@@ -7209,7 +7252,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.9.10",
+        "version": "0.9.11",
         "auth_principal": MEMPORT_AUTH_PRINCIPAL,
         "draft_statuses": list(DRAFT_STATUSES),
         "secret_guard_enabled": True,
@@ -7287,7 +7330,7 @@ def handle_memport_mcp(
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "memport-atc", "version": "0.9.10"},
+                "serverInfo": {"name": "memport-atc", "version": "0.9.11"},
             },
         }
     if method == "tools/list":
@@ -7430,7 +7473,7 @@ class MemportHandler(BaseHTTPRequestHandler):
         if close_conn:
             self.close_connection = True
 
-    def _send_html(self, content: str, status: int = 200, extra_headers: dict[str, str] | None = None) -> None:
+    def _send_html(self, content: str, status: int = 200, extra_headers: dict[str, str] | None = None, *, csp_nonce: str = "") -> None:
         raw = content.encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -7438,10 +7481,11 @@ class MemportHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
+        script_src = f"'nonce-{csp_nonce}'" if csp_nonce else "'none'"
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' https: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            f"default-src 'self'; script-src {script_src}; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         )
         for hk, hv in (extra_headers or {}).items():
             self.send_header(hk, hv)
@@ -7606,7 +7650,9 @@ class MemportHandler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 return
-            self._send_html(idx.read_text(encoding="utf-8"))
+            csp_nonce = secrets.token_urlsafe(18)
+            html_page = idx.read_text(encoding="utf-8").replace("__MEMPORT_CSP_NONCE__", csp_nonce, 1)
+            self._send_html(html_page, csp_nonce=csp_nonce)
             return
 
         # Every /api/*, /drafts/*, /feed.xml, and /feeds/* route requires per-launch auth token
@@ -7616,7 +7662,7 @@ class MemportHandler(BaseHTTPRequestHandler):
         auth_role, auth_caller = ident
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.10", "caller_role": auth_role, "caller": auth_caller, "secret_guard": True, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.11", "caller_role": auth_role, "caller": auth_caller, "secret_guard": True, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/clearance-log":
@@ -9354,20 +9400,29 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "bay_id": bay_id, "status": "LANDED"})
             return
 
-        # POST /api/bay/<bay_id>/status — general status/ticker update
+        # POST /api/bay/<bay_id>/status — Operator: full status/metadata update; Agent: strictly ticker & last_thought ONLY!
         m_bay = re.match(r"^/api/bay/([^/]+)/status$", path)
         if m_bay:
             bay_id = urllib.parse.unquote(m_bay.group(1))
-            updates = {}
-            for k in ("label", "role", "capabilities", "cart_id", "agent_id", "model", "conv_id", "ticker", "last_thought"):
-                if k in body:
-                    updates[k] = body[k]
-            if "status" in body:
-                updates["status"] = str(body["status"]).upper()
-            if "hot_topics" in body:
-                updates["hot_json"] = json.dumps(body["hot_topics"], ensure_ascii=False)
-            update_bay_fields(bay_id, **updates)
-            self._send_json({"ok": True, "bay_id": bay_id, "updated_at": now})
+            if auth_role != "operator":
+                _AGENT_STATUS_ALLOWED = frozenset({"ticker", "last_thought"})
+                disallowed = sorted(k for k in body.keys() if k not in _AGENT_STATUS_ALLOWED)
+                if disallowed:
+                    self._require_operator(auth_role, f"POST {path} updating restricted field(s): {', '.join(disallowed)}")
+                    return
+                updates = {k: str(body[k])[:500] for k in ("ticker", "last_thought") if k in body}
+            else:
+                updates = {}
+                for k in ("label", "role", "capabilities", "cart_id", "agent_id", "model", "conv_id", "ticker", "last_thought"):
+                    if k in body:
+                        updates[k] = body[k]
+                if "status" in body:
+                    updates["status"] = str(body["status"]).upper()
+                if "hot_topics" in body:
+                    updates["hot_json"] = json.dumps(body["hot_topics"], ensure_ascii=False)
+            if updates:
+                update_bay_fields(bay_id, **updates)
+            self._send_json({"ok": True, "bay_id": bay_id, "updated_fields": sorted(updates.keys()), "updated_at": now})
             return
 
         # POST /api/comms — push an intra-agent message or [Encourage]/[Elaborate]/[Order]
@@ -9782,6 +9837,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--membot-url", default=DEFAULT_MEMBOT_URL)
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL)
+    parser.add_argument("--print-tokens", action="store_true", help="Explicitly print raw Operator/Agent tokens to stdout (disabled by default to keep Docker/process logs secret-free).")
     args = parser.parse_args()
 
     global _SERVER_PORT_ACTIVE
@@ -9795,11 +9851,24 @@ def main() -> int:
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
-    print(f"Proto-Memport v0.9.10 ATC listening on http://{args.host}:{args.port}", flush=True)
-    print(f"  Operator UI: http://{display_host}:{args.port}/?token={MEMPORT_OPERATOR_TOKEN}", flush=True)
+    tok_file = write_runtime_token_file(display_host, args.port)
+    print(f"Proto-Memport v0.9.11 ATC listening on http://{args.host}:{args.port}", flush=True)
+    if _LEGACY_API_TOKEN_PROMOTED:
+        print(
+            "  WARNING    : Legacy MEMPORT_API_TOKEN was promoted to the full-authority OPERATOR token! "
+            "Pre-upgrade MCP clients still holding it retain full Operator privileges. "
+            "Set distinct MEMPORT_OPERATOR_TOKEN and MEMPORT_AGENT_TOKEN in .env to complete migration.",
+            flush=True,
+        )
+    print(f"  Token File : {tok_file} (owner-only 0600 — tokens omitted from stdout/Docker logs)", flush=True)
     print(f"  Operator Tk: {MEMPORT_OPERATOR_TOKEN_SOURCE} (human/UI/full ATC authority; HttpOnly cookie)", flush=True)
-    print(f"  Agent Token: {MEMPORT_AGENT_TOKEN} ({MEMPORT_AGENT_TOKEN_SOURCE}; least-privilege MCP/agent — cannot clear gates or HOLD ALL)", flush=True)
-    print(f"  Security   : fail-closed secret_guard=ON · Host/Origin/CSP=ON · Dual-token RBAC=ON · Sanitized Markdown HTML=ON", flush=True)
+    print(f"  Agent Token: {MEMPORT_AGENT_TOKEN_SOURCE} (least-privilege MCP/agent — cannot clear gates, HOLD ALL, or rewrite bay config/cart)", flush=True)
+    if args.print_tokens:
+        print(f"  Operator UI: http://{display_host}:{args.port}/?token={MEMPORT_OPERATOR_TOKEN}", flush=True)
+        print(f"  Agent Raw  : {MEMPORT_AGENT_TOKEN}", flush=True)
+    else:
+        print(f"  Unlock UI  : Open operator_url from {tok_file} (or restart with --print-tokens locally)", flush=True)
+    print(f"  Security   : fail-closed secret_guard=ON · Nonce CSP + img-src 'self'=ON · Dual-token RBAC=ON · Sanitized Markdown HTML=ON", flush=True)
     print(f"  Native MCP : http://{display_host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

@@ -28,6 +28,8 @@ cartridges/
 .env
 .env.*
 !.env.example
+.memport-tokens.json
+.memport-tokens*
 
 # Python / OS noise
 __pycache__/
