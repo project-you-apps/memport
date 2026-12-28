@@ -16,10 +16,22 @@ Get from zero to your first autonomous multi-agent flight in under 5 minutes.
   # Optional ultra-fast 8B scout for tight VRAM:
   ollama pull qwen2.5:7b       # ~4.4 GB
   ```
-- *(Recommended)* **Membot MCP Server** on `http://127.0.0.1:8250/mcp` for persistent semantic cartridges & Why Notes.
-- *(Optional)* **Membraine MCP Server** on `http://127.0.0.1:8300/sse` for headless-Chromium primary-source article reading with prompt-injection scanning.
+- *(Recommended)* **[Membot MCP Server](https://github.com/project-you-apps/membot)** running on `http://127.0.0.1:8250/mcp` for persistent semantic `.cart.npz` cartridges, attribution & Why Notes:
+  ```powershell
+  git clone https://github.com/project-you-apps/membot.git
+  cd membot
+  # Confine Membot to a dedicated cartridges folder (and allow Memport's "Create Missing Carts" button):
+  $env:MEMBOT_CARTRIDGE_DIRS = "$PWD\cartridges"
+  $env:MEMBOT_ALLOW_CREATE = "1"
+  $env:MEMBOT_PRINCIPAL = "Your Name"
+  $env:MEMBOT_RATE_LIMIT_LOOPBACK_EXEMPT = "1"   # localhost-only single-machine setups
+  python membot_server.py --transport http --port 8250 --writable
+  ```
+  *(Memport still starts cleanly with its built-in SQLite fallback if you skip Membot, and warns you before takeoff if `8250` is offline.)*
+- *(Optional)* **[Membraine MCP Server](https://github.com/project-you-apps/membraine)** on `http://127.0.0.1:8300/sse` for headless-Chromium primary-source article reading with 5-layer prompt-injection defense.
+- *(Optional)* **[Vector+ Studio](https://github.com/project-you-apps/vector-plus-studio)** for drag-and-drop browser ingestion of PDFs, spreadsheets, and screenshots into Membot cartridges.
 
-> **Windows Tip:** Launch Membot (`start-testbed.ps1`) and Memport in a **regular (non-elevated)** PowerShell window so created `.cart.npz` files stay readable by all your local tools without Administrator ACL friction.
+> **Windows Tip:** Launch Membot and Memport in a **regular (non-elevated)** PowerShell window so created `.cart.npz` files stay readable by all your local tools without Administrator ACL friction.
 
 ---
 

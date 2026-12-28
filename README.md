@@ -2,7 +2,7 @@
 
 **Persistent memory, human-in-the-loop safety gates, and local-first multi-agent orchestration — in one zero-dependency Python workbench.**
 
-> *Part of the [project-you-apps](https://github.com/project-you-apps) / Mem\*Suite ecosystem alongside **Membot** (persistent semantic cartridges) and **Membraine** (safe headless-Chromium web reader).*
+> *Part of the [project-you-apps](https://github.com/project-you-apps) / Mem\*Suite ecosystem alongside **[Membot](https://github.com/project-you-apps/membot)** (persistent semantic cartridges), **[Membraine](https://github.com/project-you-apps/membraine)** (safe headless-Chromium web reader), and **[Vector+ Studio](https://github.com/project-you-apps/vector-plus-studio)** (drag-and-drop cartridge studio).*
 
 ![Memport v0.6 Flight Deck running the 6-Agent Polymath Research Colloquium](docs/assets/memport-polymath-colloquium.jpg)
 *Live Flight Deck: Guarded Controller's Chair (`TOWER · GUARDED`), a 6-scientist **Polymath Research Colloquium** (`COMPLETED` emerald halo + Shared Blackboard `team-polymath-lab`), a locally generated Working Paper Abstract with Convergence vs. Clashes table & 3 falsifiable experiments (`qwen2.5:14b` + `gemma4:latest`), and live `Hold at Gate` / ATC Radio handoffs.*
@@ -42,8 +42,14 @@ flowchart LR
    ```
    *(Optional: `pip install -r requirements-optional.txt` for direct `.cart.npz` inspection and rich Markdown draft previews — Memport runs cleanly with Python 3.10+ stdlib alone!)*
 2. **Start Ollama** (with at least one local model, e.g., `ollama pull qwen2.5:14b` or `ollama pull gemma4:latest`).
-3. **Start Membot** on port `8250` *(optional — Memport still runs cleanly with its built-in SQLite fallback if Membot is offline)*.
-4. **Start Membraine** on port `8300` *(optional — enables full-article reading with prompt-injection scanning)*.
+3. **Start [Membot](https://github.com/project-you-apps/membot) on port `8250`** *(recommended — unlocks persistent `.cart.npz` cartridges, Why Notes & Shared Blackboards; Memport still boots with SQLite fallback if skipped)*:
+   ```bash
+   git clone https://github.com/project-you-apps/membot.git
+   cd membot
+   python membot_server.py --transport http --port 8250 --writable
+   ```
+   *(Tip: set `MEMBOT_CARTRIDGE_DIRS` to a dedicated workspace cartridges folder, `MEMBOT_ALLOW_CREATE=1` + `MEMBOT_PRINCIPAL="Your Name"` if you want Memport's 1-click `Create Missing Carts` button to mint new carts, and `MEMBOT_RATE_LIMIT_LOOPBACK_EXEMPT=1` on localhost-only single-machine setups!)*
+4. **Start [Membraine](https://github.com/project-you-apps/membraine) on port `8300`** *(optional — enables headless-Chromium full-article reading with 5-layer prompt-injection defense)*.
 5. **Launch Memport:**
    ```bash
    python server.py --host 127.0.0.1 --port 8350

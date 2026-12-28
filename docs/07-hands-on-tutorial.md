@@ -2,9 +2,9 @@
 
 *← [06 · Native MCP & Hybrid Fleet](06-mcp-api-and-hybrid-fleet.md) · [Wiki Home](../README.md)*
 
-Welcome aboard! This 10-mission walkthrough takes you from a fresh `git clone` to flying local Ollama pilots, interjecting like a Managing Editor, swapping whole teams in the **Team Hangar**, auditing a codebase with **`repo_scan`**, dispatching parallel zero-VRAM **Cloudflare Workers AI** scouts & **Flux** illustrations, running **Ambient editorial meetings**, and testing **`📋 Team Tasklists`**, **`🚨 Hold the Presses!`** preemptive interrupts, and **mid-flight `429` failover with 100% preserved context**.
+Welcome aboard! This 11-mission walkthrough takes you from a fresh `git clone` to flying local Ollama pilots, interjecting like a Managing Editor, swapping whole teams in the **Team Hangar**, auditing a codebase with **`repo_scan`**, dispatching parallel zero-VRAM **Cloudflare Workers AI** scouts & **Flux** illustrations, running **Ambient editorial meetings**, testing **`📋 Team Tasklists`**, **`🚨 Hold the Presses!`** preemptive interrupts, and **mid-flight `429` failover with 100% preserved context**, and editing drafts across the **Editorial Desk** & **Expandable Flight Bay Pad**.
 
-You can complete **Preflight + Missions 1–4 & 7–10** 100% locally with **zero API keys**, and unlock **Missions 5–6 & live `429` failover** with a free Cloudflare Workers AI token (`10,000` free neurons/day).
+You can complete **Preflight + Missions 1–4 & 7–11** 100% locally with **zero API keys**, and unlock **Missions 5–6 & live `429` failover** with a free Cloudflare Workers AI token (`10,000` free neurons/day).
 
 ---
 
@@ -29,17 +29,27 @@ ollama pull gemma4:latest    # strong writer & synthesizer (~9 GB)
 ```
 > **32 GB RAM / 12–16 GB VRAM Tip (Windows/Linux):** By default Ollama keeps previously used models loaded in RAM for 5 minutes. Setting `OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_FLASH_ATTENTION=1`, and `OLLAMA_KV_CACHE_TYPE=q8_0` keeps RAM crisp when switching models!
 
-### 3. Optional Companions (Membot & Membraine)
-- **Membot (`:8250`)** gives every agent a persistent semantic `.cart.npz` cartridge (with attribution, **Why Notes**, and tamper-evident **Sealed Carts**).
-- **Membraine (`:8300`)** gives agents a headless-Chromium web reader with built-in prompt-injection scanning.
-- **Neither is required to start!** If Membot or Membraine isn't running, Memport still flies cleanly using its built-in SQLite deliverables store, live RSS feeds, and zero-key web/arXiv search.
+### 3. Recommended Companion: Start [Membot](https://github.com/project-you-apps/membot) on `:8250` (Plus Optional [Membraine](https://github.com/project-you-apps/membraine) & [Vector+ Studio](https://github.com/project-you-apps/vector-plus-studio))
+All Mem\*Suite companion tools live in **[github.com/project-you-apps](https://github.com/project-you-apps)**:
+- **[Membot (`:8250`)](https://github.com/project-you-apps/membot) *(Recommended — powers Mission 7 & persistent memory)*:** Gives every agent a portable, persistent semantic `.cart.npz` cartridge (with `agent_id` attribution, **Why Notes**, and tamper-evident **Sealed Carts**). Start it in a second terminal:
+  ```bash
+  git clone https://github.com/project-you-apps/membot.git
+  cd membot
+  # Optional: confine to a dedicated folder & allow Memport's 1-click "Create Missing Carts" button:
+  #   export MEMBOT_CARTRIDGE_DIRS="$PWD/cartridges"
+  #   export MEMBOT_ALLOW_CREATE=1 MEMBOT_PRINCIPAL="Your Name" MEMBOT_RATE_LIMIT_LOOPBACK_EXEMPT=1
+  python membot_server.py --transport http --port 8250 --writable
+  ```
+- **[Membraine (`:8300`)](https://github.com/project-you-apps/membraine) *(Optional)*:** Headless-Chromium primary-source web reader with a 5-layer prompt-injection defense pipeline.
+- **[Vector+ Studio](https://github.com/project-you-apps/vector-plus-studio) *(Optional)*:** Browser front end to drag-and-drop PDFs, spreadsheets, or screenshots straight into Membot cartridges.
+- **Want to test Memport first without companions?** Neither is required to boot! If Membot or Membraine isn't running, Memport still flies cleanly using its built-in SQLite deliverables store, live RSS feeds, and zero-key web/arXiv search (and shows a friendly warning before launch when Membot `8250` is offline).
 
 ### 4. Start the Air Traffic Control Server
 *(On Windows, launch from a **normal, non-elevated** terminal so local file permissions stay clean.)*
 ```bash
 python server.py --host 127.0.0.1 --port 8350
 ```
-Open **`http://127.0.0.1:8350`** in your browser. Feel free to click through the 6-step spotlight tour — or hit `Skip / Exit ✕` and follow the missions below!
+Open **`http://127.0.0.1:8350`** in your browser. Click **`🎓 Tour`** in the top bar for the **10-step Interactive Spotlight Walkthrough** — or jump straight into the missions below!
 
 ---
 
