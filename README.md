@@ -33,7 +33,24 @@ flowchart LR
 
 ---
 
-## 60-Second Quickstart
+## 🐳 60-Second Docker Quickstart (Recommended for New Users)
+
+Launch **Memport (`:8350`)** + an air-gapped **Membot (`:8000` private)** container wired together in one command — with persistent cartridges, `MEMBOT_API_KEY` auth, and local `./drafts` output:
+
+```bash
+git clone https://github.com/project-you-apps/memport.git
+cd memport
+cp .env.example .env      # Set MEMBOT_API_KEY + MEMBOT_PRINCIPAL (and optional free Cloudflare keys!)
+docker compose up --build
+```
+
+Open **`http://127.0.0.1:8350`** in your browser and click **`🎓 Tour`** (or **`Create Missing Carts`** in the top banner to mint your starter `.cart.npz` cartridges on the spot!).
+- **Local GPU via Host Ollama:** Keep [Ollama](https://ollama.com) running on your host (`ollama pull qwen2.5:14b`) — Docker automatically connects via `host.docker.internal:11434`. *(No local GPU? Drop free `CF_ACCOUNT_ID` + `CF_API_TOKEN` into `.env` to fly Cloudflare Workers AI scouts immediately!)*
+- **Security by Default:** Membot runs on a private `internal: true` Docker network with zero internet egress and no published host port; Memport binds strictly to `127.0.0.1:8350` (loopback-only).
+
+---
+
+## Native Python Quickstart (Without Docker)
 
 1. **Clone Memport:**
    ```bash

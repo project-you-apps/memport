@@ -122,6 +122,7 @@ MD_TO_EMAIL = Path(os.environ["MEMPORT_MD_TO_EMAIL"]).resolve() if os.environ.ge
 
 DEFAULT_PORT = int(os.environ.get("MEMPORT_PORT", "8350"))
 DEFAULT_MEMBOT_URL = os.environ.get("MEMPORT_MEMBOT_URL", "http://127.0.0.1:8250/mcp")
+DEFAULT_MEMBOT_API_KEY = os.environ.get("MEMBOT_API_KEY", "").strip()
 DEFAULT_MEMBRAINE_URL = os.environ.get("MEMPORT_MEMBRAINE_URL", "http://127.0.0.1:8300/sse")
 DEFAULT_OLLAMA_URL = os.environ.get("MEMPORT_OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_MODEL = os.environ.get("MEMPORT_DEFAULT_MODEL", "gemma4:latest")
@@ -2932,7 +2933,7 @@ class MembotBridge:
         return {"meta": meta, "raw": body, "hits": hits}
 
 
-BRIDGE = MembotBridge(DEFAULT_MEMBOT_URL)
+BRIDGE = MembotBridge(DEFAULT_MEMBOT_URL, api_key=DEFAULT_MEMBOT_API_KEY)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5823,7 +5824,7 @@ def set_draft_editorial_status(rel_path: str, status: str, notes: str = "") -> d
         dest_md = final_dir / src_name
         safe_md, _ = _guard_redact(info.get("markdown") or "")
         dest_md.write_text(safe_md, encoding="utf-8")
-        final_rel = str(dest_md.relative_to(TESTBED_DIR)).replace("\\", "/")
+        final_rel = _rel_draft_path(dest_md)
         if MD_TO_EMAIL and MD_TO_EMAIL.exists():
             try:
                 subprocess.run(
@@ -5884,7 +5885,7 @@ def export_chat_markdown(channel: str, *, include_archived: bool = False) -> dic
     md_out = "\n".join(lines)
     out_path = arch_dir / fname
     out_path.write_text(md_out, encoding="utf-8")
-    rel = str(out_path.relative_to(TESTBED_DIR)).replace("\\", "/")
+    rel = _rel_draft_path(out_path)
     return {"ok": True, "channel": chan, "count": len(rows), "filename": fname, "rel_path": rel, "markdown": md_out}
 
 
@@ -5910,7 +5911,7 @@ def list_draft_files() -> list[dict[str, Any]]:
     out = []
     for p in files[:45]:
         st = p.stat()
-        rel = str(p.relative_to(TESTBED_DIR)).replace("\\", "/")
+        rel = _rel_draft_path(p)
         meta = _parse_draft_meta(p)
         bid = meta["bay_id"]
         tid = bay_to_team.get(bid, "")
@@ -5944,13 +5945,29 @@ def list_draft_files() -> list[dict[str, Any]]:
     return out
 
 
+def _rel_draft_path(p: Path) -> str:
+    try:
+        return str(p.resolve().relative_to(TESTBED_DIR.resolve())).replace("\\", "/")
+    except ValueError:
+        pass
+    try:
+        return "drafts/" + str(p.resolve().relative_to(DRAFTS_DIR.resolve())).replace("\\", "/")
+    except ValueError:
+        pass
+    try:
+        return str(p.resolve().relative_to(HERE.resolve())).replace("\\", "/")
+    except ValueError:
+        return p.name
+
+
 def _resolve_draft_path(rel_path: str, *, writable_only: bool = False) -> Path | None:
     clean = (rel_path or "").replace("\\", "/").lstrip("/")
     if not clean or ".." in clean:
         return None
     stripped = clean[len("memport-proto/"):] if clean.startswith("memport-proto/") else clean
+    stripped_drafts = stripped[len("drafts/"):] if stripped.startswith("drafts/") else stripped
     full: Path | None = None
-    for base, cand in ((TESTBED_DIR, clean), (HERE, stripped), (HERE, clean)):
+    for base, cand in ((DRAFTS_DIR, stripped_drafts), (TESTBED_DIR, clean), (HERE, stripped), (HERE, clean)):
         p = (base / cand).resolve()
         try:
             p.relative_to(base.resolve())
@@ -6034,7 +6051,7 @@ def save_draft_file(rel_path: str, markdown: str) -> dict[str, Any]:
         final_dir.mkdir(parents=True, exist_ok=True)
         dest_md = final_dir / full.name
         dest_md.write_text(safe_md, encoding="utf-8")
-        final_synced = str(dest_md.relative_to(TESTBED_DIR)).replace("\\", "/")
+        final_synced = _rel_draft_path(dest_md)
         if MD_TO_EMAIL and MD_TO_EMAIL.exists():
             try:
                 subprocess.run(
@@ -7250,6 +7267,10 @@ class MemportHandler(BaseHTTPRequestHandler):
 
         if path == "/api/models":
             self._send_json({"models": list_ollama_models(force=True)})
+            return
+
+        if path in ("/health", "/api/health"):
+            self._send_json({"ok": True, "service": "memport", "time": utc_now()})
             return
 
         if path == "/api/state":

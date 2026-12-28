@@ -1,0 +1,75 @@
+# =============================================================================
+# Memport + Membot — Lightweight 1-Command Docker Starter Kit
+# =============================================================================
+# Quickstart:
+#   1. cp .env.example .env    (set MEMBOT_API_KEY and MEMBOT_PRINCIPAL!)
+#   2. docker compose up --build
+#   3. Open http://127.0.0.1:8350 in your browser!
+#
+# Architecture & Security Defaults:
+#   - Membot runs on an air-gapped private Docker network (`internal: true`)
+#     with NO outbound internet access and NO host port published; its offline
+#     embedding model is baked into the image and every route requires MEMBOT_API_KEY.
+#   - Memport binds strictly to 127.0.0.1:8350 (loopback-only!), bridges your
+#     browser + host Ollama (host.docker.internal:11434) + optional Cloudflare
+#     Workers AI to the private Membot container, and writes drafts to ./drafts.
+# =============================================================================
+
+services:
+  membot:
+    build:
+      # Builds directly from the official public Membot repo (or override MEMBOT_BUILD_CONTEXT=../membot locally)
+      context: ${MEMBOT_BUILD_CONTEXT:-https://github.com/project-you-apps/membot.git#main}
+    environment:
+      MEMBOT_API_KEY: ${MEMBOT_API_KEY:?Set MEMBOT_API_KEY in .env (any long random string)}
+      MEMBOT_ALLOW_CREATE: "1"
+      MEMBOT_PRINCIPAL: ${MEMBOT_PRINCIPAL:-Memport Operator}
+      MEMBOT_CREATE_MAX_PER_SESSION: "20"
+    volumes:
+      - membot-cartridges:/data/cartridges
+      - membot-runtime:/data/runtime
+      - membot-import:/data/import:ro
+    networks:
+      - private
+    restart: unless-stopped
+
+  memport:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      # Strictly loopback-only so your local ATC workbench is never exposed to LAN/Wi-Fi
+      - "127.0.0.1:${MEMPORT_PORT:-8350}:8350"
+    environment:
+      MEMPORT_MEMBOT_URL: http://membot:8000/mcp
+      MEMBOT_API_KEY: ${MEMBOT_API_KEY:?Set MEMBOT_API_KEY in .env}
+      MEMPORT_OLLAMA_URL: ${MEMPORT_OLLAMA_URL:-http://host.docker.internal:11434}
+      MEMPORT_MEMBRAINE_URL: ${MEMPORT_MEMBRAINE_URL:-http://host.docker.internal:8300/sse}
+      MEMPORT_DEFAULT_MODEL: ${MEMPORT_DEFAULT_MODEL:-qwen2.5:14b}
+      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+      CF_API_TOKEN: ${CF_API_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - membot-cartridges:/data/cartridges
+      - memport-data:/data/memport
+      - membot-import:/data/import
+      # Published Markdown drafts & Flux illustrations appear right in your local ./drafts folder:
+      - ./drafts:/data/drafts
+    networks:
+      - private
+      - default
+    depends_on:
+      membot:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  private:
+    internal: true
+
+volumes:
+  membot-cartridges:
+  membot-runtime:
+  membot-import:
+  memport-data:

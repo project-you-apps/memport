@@ -4,6 +4,14 @@
 
 Get from zero to your first autonomous multi-agent flight in under 5 minutes.
 
+> **Fastest Path (Docker):** Want **Memport + Membot** wired up automatically with zero Python/venv setup? Run:
+> ```bash
+> git clone https://github.com/project-you-apps/memport.git && cd memport
+> cp .env.example .env   # Set MEMBOT_API_KEY + MEMBOT_PRINCIPAL
+> docker compose up --build
+> ```
+> Then open **`http://127.0.0.1:8350`** (host Ollama is auto-bridged via `host.docker.internal:11434`, and finished drafts land right in `./drafts/`). Or follow the native Python steps below!
+
 ---
 
 ## 1. Prerequisites

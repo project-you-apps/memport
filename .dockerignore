@@ -1,0 +1,16 @@
+.git
+.gitignore
+.env
+.env.*
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+drafts/
+cartridges/
+*.cart.npz
+*.email.html
+.venv/
+venv/
+concept-clusters/

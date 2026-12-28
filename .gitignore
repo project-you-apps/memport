@@ -27,6 +27,7 @@ cartridges/
 # Secrets & environment files
 .env
 .env.*
+!.env.example
 
 # Python / OS noise
 __pycache__/
