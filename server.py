@@ -7263,7 +7263,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             name = h
         return name in ("127.0.0.1", "localhost")
 
-    def _check_host_and_origin(self) -> bool:
+    def _check_host_and_origin(self, req_path: str = "") -> bool:
         """Reject DNS-rebinding (non-loopback Host) and cross-origin browser CSRF requests."""
         host_hdr = (self.headers.get("Host") or "").strip()
         if not self._is_valid_loopback_host(host_hdr):
@@ -7280,8 +7280,18 @@ class MemportHandler(BaseHTTPRequestHandler):
                 return False
         sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sfs and sfs not in ("same-origin", "none"):
-            self._send_json({"error": f"Forbidden: cross-site fetch rejected (Sec-Fetch-Site={sfs})."}, 403, close_conn=True)
-            return False
+            # Permit safe top-level browser link navigations ONLY to the empty HTML shell ('/' or '/index.html')
+            sfm = (self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
+            sfd = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+            is_safe_top_nav = (
+                getattr(self, "command", "") == "GET"
+                and req_path in ("/", "/index.html")
+                and sfm == "navigate"
+                and sfd == "document"
+            )
+            if not is_safe_top_nav:
+                self._send_json({"error": f"Forbidden: cross-site fetch rejected (Sec-Fetch-Site={sfs})."}, 403, close_conn=True)
+                return False
         return True
 
     def _extract_supplied_token(self, qs: dict[str, list[str]] | None = None, *, allow_query: bool = False) -> str:
@@ -7345,11 +7355,11 @@ class MemportHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self) -> None:
-        if not self._check_host_and_origin():
-            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        if not self._check_host_and_origin(path):
+            return
 
         # Minimal unauthenticated liveness probe for Docker HEALTHCHECK (zero state or secrets exposed)
         if path == "/health":
