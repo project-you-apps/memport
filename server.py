@@ -31,6 +31,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 import html
+from html.parser import HTMLParser
 import hmac
 import http.client
 from http.cookies import SimpleCookie
@@ -134,11 +135,30 @@ DEFAULT_MEMBRAINE_URL = os.environ.get("MEMPORT_MEMBRAINE_URL", "http://127.0.0.
 DEFAULT_OLLAMA_URL = os.environ.get("MEMPORT_OLLAMA_URL", "http://127.0.0.1:11434")
 DEFAULT_MODEL = os.environ.get("MEMPORT_DEFAULT_MODEL", "gemma4:latest")
 
-# Per-launch API auth token (required on every /api/*, /mcp, /drafts/*, and /feeds/* route)
-_ENV_API_TOKEN = os.environ.get("MEMPORT_API_TOKEN", "").strip()
-MEMPORT_AUTH_TOKEN = _ENV_API_TOKEN or secrets.token_urlsafe(32)
-MEMPORT_AUTH_TOKEN_SOURCE = "env (MEMPORT_API_TOKEN)" if _ENV_API_TOKEN else "ephemeral per-launch"
+# Dual-token RBAC auth (v0.9.10):
+#   - Operator token (human / Controller's Chair): full ATC authority (clear gates, toggle hold_gate/local_only/HOLD ALL,
+#     edit hangar/bays/blueprints/resources/editor settings, delete resources, open browser UI session).
+#   - Agent token (MCP / automated agents): read state/drafts, post/claim tickets, send cues, launch ungated bays;
+#     CANNOT clear Hold-at-Gate, weaken hold_gate/local_only, toggle HOLD ALL, or mutate hangar/bay/editor config.
+_ENV_OPERATOR_TOKEN = (os.environ.get("MEMPORT_OPERATOR_TOKEN") or os.environ.get("MEMPORT_API_TOKEN") or "").strip()
+MEMPORT_OPERATOR_TOKEN = _ENV_OPERATOR_TOKEN or secrets.token_urlsafe(32)
+MEMPORT_AUTH_TOKEN = MEMPORT_OPERATOR_TOKEN  # backwards-compatible internal alias
+MEMPORT_OPERATOR_TOKEN_SOURCE = (
+    "env (MEMPORT_OPERATOR_TOKEN)" if os.environ.get("MEMPORT_OPERATOR_TOKEN", "").strip()
+    else ("env (MEMPORT_API_TOKEN)" if os.environ.get("MEMPORT_API_TOKEN", "").strip() else "ephemeral per-launch")
+)
+_ENV_AGENT_TOKEN = os.environ.get("MEMPORT_AGENT_TOKEN", "").strip()
+if _ENV_AGENT_TOKEN and hmac.compare_digest(_ENV_AGENT_TOKEN, MEMPORT_OPERATOR_TOKEN):
+    raise SystemExit(
+        "FATAL: MEMPORT_AGENT_TOKEN must be distinct from MEMPORT_OPERATOR_TOKEN / MEMPORT_API_TOKEN. "
+        "Memport refuses to start when human operator and agent credentials collapse to the same token."
+    )
+MEMPORT_AGENT_TOKEN = _ENV_AGENT_TOKEN or secrets.token_urlsafe(32)
+while hmac.compare_digest(MEMPORT_AGENT_TOKEN, MEMPORT_OPERATOR_TOKEN):
+    MEMPORT_AGENT_TOKEN = secrets.token_urlsafe(32)
+MEMPORT_AGENT_TOKEN_SOURCE = "env (MEMPORT_AGENT_TOKEN)" if _ENV_AGENT_TOKEN else "ephemeral per-launch"
 MEMPORT_AUTH_PRINCIPAL = os.environ.get("MEMPORT_PRINCIPAL", "").strip() or "Managing Editor"
+MEMPORT_AGENT_PRINCIPAL = os.environ.get("MEMPORT_AGENT_PRINCIPAL", "").strip() or "Automated Agent"
 ALLOWED_SHARED_DOCS: frozenset[str] = frozenset({"MEMPORT-ROADMAP.md", "PENDING-FEATURES.md", "README.md"})
 ALLOWED_EXTERNAL_EDITORS: frozenset[str] = frozenset({"system", "notepad++", "vscode", "notepad"})
 _SERVER_PORT_ACTIVE = DEFAULT_PORT
@@ -4691,12 +4711,20 @@ def evaluate_preflight_clearance(
     *,
     mission: str = "",
     controller: str = "",
+    caller_role: str = "operator",
     trigger: str = "manual",
     clear_gate: bool = False,
     confirm_tower: bool = False,
     override_hold: bool = False,
 ) -> tuple[str, str]:
     """Unified pre-flight governance gate (allow / deny / escalate) run inside launch_bay_flight() for EVERY launch path."""
+    # Defense-in-depth: non-operator tokens can NEVER clear Hold-at-Gate, override Master HOLD ALL, or dispatch Tower bays.
+    eff_role = (caller_role or "agent").strip().lower()
+    if eff_role != "operator":
+        clear_gate = False
+        override_hold = False
+        confirm_tower = False
+
     is_tower = False
     gate_armed = False
     bay_dict: dict[str, Any] = {"bay_id": bay_id}
@@ -4714,7 +4742,7 @@ def evaluate_preflight_clearance(
         return "deny", f"Pre-flight clearance check failed: {exc}"
 
     if is_tower and not confirm_tower:
-        msg = f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true if you really want to dispatch the ATC on this task."
+        msg = f"Controller's Chair ('{bay_id}') is minding the store — pass confirm_tower=true as an operator if you really want to dispatch the ATC on this task."
         _log_clearance(bay_id, controller, trigger, "escalate", msg, gate_armed=gate_armed)
         return "escalate", msg
 
@@ -4724,12 +4752,12 @@ def evaluate_preflight_clearance(
         return "deny", msg
 
     if gate_armed and not clear_gate:
-        msg = f"🚦 Hold-at-Gate is armed on bay '{bay_id}' ({trigger}) — explicit human clearance (clear_gate=true) required before takeoff."
+        msg = f"🚦 Hold-at-Gate is armed on bay '{bay_id}' ({trigger}, role={eff_role}) — explicit human operator clearance (clear_gate=true with operator token) required before takeoff."
         try:
             with _DB_LOCK, get_db() as conn:
                 conn.execute(
                     "UPDATE bays SET status = 'HOLDING', ticker = ?, updated_at = ? WHERE bay_id = ? AND status != 'IN_FLIGHT'",
-                    (f"Held at Gate ({trigger}) — awaiting ATC clearance", utc_now(), bay_id),
+                    (f"Held at Gate ({trigger}) — awaiting operator clearance", utc_now(), bay_id),
                 )
                 conn.commit()
         except Exception:
@@ -4761,7 +4789,7 @@ def evaluate_preflight_clearance(
             _log_clearance(bay_id, controller, trigger, "deny", msg, gate_armed=gate_armed, clear_gate_used=clear_gate)
             return "deny", msg
 
-    allow_reason = "Gate explicitly cleared by operator" if (gate_armed and clear_gate) else "Pre-flight clearance granted"
+    allow_reason = f"Gate explicitly cleared by operator ({controller})" if (gate_armed and clear_gate) else f"Pre-flight clearance granted (role={eff_role})"
     _log_clearance(bay_id, controller, trigger, "allow", allow_reason, gate_armed=gate_armed, clear_gate_used=clear_gate)
     return "allow", allow_reason
 
@@ -4778,6 +4806,7 @@ def launch_bay_flight(
     confirm_tower: bool = False,
     upgrade_on_retry: bool = False,
     controller: str = "",
+    caller_role: str = "operator",
     tasklist_item_id: int | None = None,
     clear_gate: bool = False,
     trigger: str = "manual",
@@ -4787,6 +4816,7 @@ def launch_bay_flight(
         bay_id,
         mission=mission,
         controller=eff_ctrl,
+        caller_role=caller_role,
         trigger=trigger,
         clear_gate=clear_gate,
         confirm_tower=confirm_tower,
@@ -4825,6 +4855,7 @@ def launch_team_cycle(
     ollama_url: str = DEFAULT_OLLAMA_URL,
     keep_autopilot_count: bool = False,
     principal: str = "Managing Editor",
+    caller_role: str = "operator",
 ) -> tuple[bool, str]:
     if _GLOBAL_HOLD.is_set():
         return False, "Master HOLD ALL is active — release HOLD ALL before launching a team."
@@ -4890,6 +4921,9 @@ def launch_team_cycle(
         num_predict_override=num_predict_override,
         team_id=team_id,
         cycle_id=cycle_id,
+        controller=eff_principal,
+        caller_role=caller_role,
+        trigger="team_launch",
     )
     if not ok:
         with _DB_LOCK, get_db() as conn:
@@ -4899,7 +4933,7 @@ def launch_team_cycle(
     return True, f"Team '{team['label']}' launched ({team['mode'].upper()} · Stage 1: {first_bay})!"
 
 
-def resume_team_gate(team_id: str, ollama_url: str = DEFAULT_OLLAMA_URL) -> tuple[bool, str]:
+def resume_team_gate(team_id: str, ollama_url: str = DEFAULT_OLLAMA_URL, controller: str = "") -> tuple[bool, str]:
     if _GLOBAL_HOLD.is_set():
         return False, "Master HOLD ALL is active — release HOLD ALL first."
     now = utc_now()
@@ -4917,8 +4951,9 @@ def resume_team_gate(team_id: str, ollama_url: str = DEFAULT_OLLAMA_URL) -> tupl
             (cid, now, team_id),
         )
         conn.commit()
-    append_flight_log(pending, "GATE_CLEARED", f"ATC cleared Hold-at-Gate for {team['label']}")
-    return launch_bay_flight(pending, team_id=team_id, cycle_id=cid, ollama_url=ollama_url, clear_gate=True, trigger="gate_clear")
+    eff_ctrl = (controller or f"👤 {MEMPORT_AUTH_PRINCIPAL}").strip()[:60]
+    append_flight_log(pending, "GATE_CLEARED", f"Operator ({eff_ctrl}) cleared Hold-at-Gate for {team['label']}")
+    return launch_bay_flight(pending, team_id=team_id, cycle_id=cid, ollama_url=ollama_url, controller=eff_ctrl, caller_role="operator", clear_gate=True, trigger="gate_clear")
 
 
 def _auto_claim_loop(ollama_url: str = DEFAULT_OLLAMA_URL) -> None:
@@ -6410,13 +6445,149 @@ def build_rss_feed_xml(team_id: str = "ai-newsroom", base_url: str = "http://127
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(rss, encoding="unicode")
 
 
+_SAFE_HTML_TAGS: frozenset[str] = frozenset({
+    "p", "br", "hr", "h1", "h2", "h3", "h4", "h5", "h6",
+    "strong", "b", "em", "i", "u", "s", "del", "ins",
+    "code", "pre", "blockquote", "ul", "ol", "li",
+    "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+    "a", "img", "span", "div", "sup", "sub", "dl", "dt", "dd",
+})
+_VOID_HTML_TAGS: frozenset[str] = frozenset({"br", "hr", "img"})
+_DROP_CONTENT_HTML_TAGS: frozenset[str] = frozenset({
+    "script", "style", "iframe", "object", "embed", "svg", "math",
+    "template", "noscript", "form", "textarea", "title", "head",
+})
+
+
+def _is_safe_href(val: str) -> str:
+    s = re.sub(r"[\x00-\x20\x7f]+", "", (val or "")).strip()
+    low = s.lower()
+    if low.startswith("https://") or low.startswith("http://"):
+        return s
+    return ""
+
+
+def _is_safe_img_src(val: str) -> str:
+    s = re.sub(r"[\x00-\x20\x7f]+", "", (val or "")).strip()
+    low = s.lower()
+    if low.startswith("https://"):
+        return s
+    if s.startswith("/drafts/") and ".." not in s and "\\" not in s:
+        return s
+    return ""
+
+
+class _SafeMarkdownHTMLSanitizer(HTMLParser):
+    """Strict allowlist HTML sanitizer blocking stored XSS from LLM/RSS/web-derived Markdown drafts."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self._drop_stack: list[str] = []
+        self._open_stack: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = (tag or "").lower()
+        if t in _DROP_CONTENT_HTML_TAGS:
+            self._drop_stack.append(t)
+            return
+        if self._drop_stack or t not in _SAFE_HTML_TAGS:
+            return
+        attr_map = {(k or "").lower(): (v or "") for k, v in attrs if k}
+        clean_attrs: list[str] = []
+        if t == "a":
+            href = _is_safe_href(attr_map.get("href", ""))
+            if href:
+                clean_attrs.append(f'href="{html.escape(href, quote=True)}"')
+                clean_attrs.append('target="_blank"')
+                clean_attrs.append('rel="noopener noreferrer"')
+            title = attr_map.get("title", "").strip()
+            if title:
+                clean_attrs.append(f'title="{html.escape(title[:200], quote=True)}"')
+        elif t == "img":
+            src = _is_safe_img_src(attr_map.get("src", ""))
+            if not src:
+                return
+            clean_attrs.append(f'src="{html.escape(src, quote=True)}"')
+            alt = attr_map.get("alt", "").strip()
+            clean_attrs.append(f'alt="{html.escape(alt[:300], quote=True)}"')
+            title = attr_map.get("title", "").strip()
+            if title:
+                clean_attrs.append(f'title="{html.escape(title[:200], quote=True)}"')
+        elif t in ("th", "td"):
+            for span_k in ("colspan", "rowspan"):
+                sv = attr_map.get(span_k, "").strip()
+                if sv.isdigit() and 1 <= int(sv) <= 20:
+                    clean_attrs.append(f'{span_k}="{sv}"')
+            align = attr_map.get("align", "").strip().lower()
+            if align in ("left", "center", "right"):
+                clean_attrs.append(f'align="{align}"')
+
+        attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
+        if t in _VOID_HTML_TAGS:
+            self.parts.append(f"<{t}{attr_str} />")
+        else:
+            self._open_stack.append(t)
+            self.parts.append(f"<{t}{attr_str}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = (tag or "").lower()
+        if t in _DROP_CONTENT_HTML_TAGS:
+            return
+        self.handle_starttag(tag, attrs)
+        if t not in _VOID_HTML_TAGS and self._open_stack and self._open_stack[-1] == t:
+            self._open_stack.pop()
+            self.parts.append(f"</{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = (tag or "").lower()
+        if self._drop_stack:
+            if t == self._drop_stack[-1]:
+                self._drop_stack.pop()
+            elif t in self._drop_stack:
+                while self._drop_stack and self._drop_stack[-1] != t:
+                    self._drop_stack.pop()
+                if self._drop_stack:
+                    self._drop_stack.pop()
+            return
+        if t not in _SAFE_HTML_TAGS or t in _VOID_HTML_TAGS:
+            return
+        if t in self._open_stack:
+            while self._open_stack:
+                top = self._open_stack.pop()
+                self.parts.append(f"</{top}>")
+                if top == t:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._drop_stack:
+            return
+        self.parts.append(html.escape(data, quote=False))
+
+    def handle_comment(self, data: str) -> None:
+        return
+
+    def get_html(self) -> str:
+        while self._open_stack:
+            self.parts.append(f"</{self._open_stack.pop()}>")
+        return "".join(self.parts)
+
+
+def sanitize_rendered_html(raw_html: str) -> str:
+    parser = _SafeMarkdownHTMLSanitizer()
+    parser.feed(raw_html or "")
+    parser.close()
+    return parser.get_html()
+
+
 def render_simple_markdown(md: str) -> str:
     try:
         import markdown as md_lib  # type: ignore
 
-        return md_lib.markdown(md, extensions=["tables", "fenced_code", "sane_lists"])
+        raw_html = md_lib.markdown(md, extensions=["tables", "fenced_code", "sane_lists"])
+        return sanitize_rendered_html(raw_html)
     except ImportError:
-        return f"<pre style='white-space:pre-wrap;font-family:inherit'>{html.escape(md)}</pre>"
+        return f"<pre>{html.escape(md)}</pre>"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -7038,7 +7209,7 @@ def build_state_snapshot(force_membot: bool = False) -> dict[str, Any]:
 
     return {
         "server_time": utc_now(),
-        "version": "0.9.9",
+        "version": "0.9.10",
         "auth_principal": MEMPORT_AUTH_PRINCIPAL,
         "draft_statuses": list(DRAFT_STATUSES),
         "secret_guard_enabled": True,
@@ -7095,10 +7266,18 @@ _MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
+def handle_memport_mcp(
+    rpc: dict[str, Any],
+    *,
+    caller_role: str = "agent",
+    caller_name: str = MEMPORT_AGENT_PRINCIPAL,
+) -> dict[str, Any] | None:
     method = rpc.get("method", "")
     rid = rpc.get("id")
     params = rpc.get("params") or {}
+    eff_role = "operator" if caller_role == "operator" else "agent"
+    eff_caller = (caller_name or (MEMPORT_AUTH_PRINCIPAL if eff_role == "operator" else MEMPORT_AGENT_PRINCIPAL)).strip()[:60]
+    ctrl_badge = f"👤 {eff_caller}" if eff_role == "operator" else f"🤖 {eff_caller}"
     if method == "notifications/initialized":
         return None
     if method == "initialize":
@@ -7108,7 +7287,7 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
             "result": {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "memport-atc", "version": "0.5.0"},
+                "serverInfo": {"name": "memport-atc", "version": "0.9.10"},
             },
         }
     if method == "tools/list":
@@ -7122,30 +7301,40 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
                 s = build_state_snapshot(force_membot=False)
                 out = {
                     "version": s["version"],
+                    "caller_role": eff_role,
+                    "caller": eff_caller,
                     "membot_ok": s["membot_ok"],
                     "membraine_ok": s["membraine_ok"],
                     "gpu_busy": s["gpu_busy"],
                     "global_hold": s["global_hold"],
                     "teams": [{"team_id": t["team_id"], "status": t["status"], "mode": t["mode"], "hops": f"{t['cycle_hops']}/{t['max_followups']}"} for t in s["teams"]],
-                    "bays": [{"bay_id": b["bay_id"], "status": b["status"], "model": b["model"], "cart": b["cart_id"], "patterns": b["n_patterns"], "open_cues": b["open_cues"]} for b in s["bays"]],
+                    "bays": [{"bay_id": b["bay_id"], "status": b["status"], "model": b["model"], "cart": b["cart_id"], "hold_gate": b["hold_gate"], "patterns": b["n_patterns"], "open_cues": b["open_cues"]} for b in s["bays"]],
                     "open_tickets": [t["id"] for t in s["tickets"] if t["status"] == "open"],
                     "newest_draft": s["drafts"][0]["rel_path"] if s["drafts"] else "",
                 }
             elif tname == "memport_launch_team":
-                ok, msg = launch_team_cycle(str(args.get("team_id", "ai-newsroom")), brief=str(args.get("brief", "")))
+                ok, msg = launch_team_cycle(
+                    str(args.get("team_id", "ai-newsroom")),
+                    brief=str(args.get("brief", "")),
+                    principal=eff_caller,
+                    caller_role=eff_role,
+                )
                 out = {"ok": ok, "message": msg}
             elif tname == "memport_takeoff":
                 fp = args.get("fuel_preset") or None
                 np_ov = resolve_fuel_tokens(fp, None)[1] if fp else None
+                # Agent tokens NEVER clear Hold-at-Gate, override HOLD ALL, or dispatch Tower bays!
+                allow_clear_gate = bool(args.get("clear_gate", False)) if eff_role == "operator" else False
                 ok, msg = launch_bay_flight(
                     str(args["bay_id"]),
                     mission=str(args.get("mission", "")),
                     num_predict_override=np_ov,
-                    controller=f"🛰 MCP ({MEMPORT_AUTH_PRINCIPAL})",
-                    clear_gate=bool(args.get("clear_gate", False)),
+                    controller=ctrl_badge,
+                    caller_role=eff_role,
+                    clear_gate=allow_clear_gate,
                     trigger="mcp",
                 )
-                out = {"ok": ok, "message": msg}
+                out = {"ok": ok, "message": msg, "caller_role": eff_role}
             elif tname == "memport_send_cue":
                 to_a = str(args["to_agent"]).strip()
                 txt = str(args["text"]).strip()
@@ -7153,31 +7342,32 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
                 cond = str(args.get("condition", "green")).strip().lower()
                 with _DB_LOCK, get_db() as conn:
                     cur = conn.execute(
-                        "INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at) VALUES ('controller-mcp', ?, ?, ?, ?, '', 'open', ?, ?)",
-                        (to_a, kind, cond if cond in VALID_CONDITIONS else "green", txt, now, now),
+                        "INSERT INTO comms (from_agent, to_agent, kind, condition, text, ref, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 'open', ?, ?)",
+                        (eff_caller, to_a, kind, cond if cond in VALID_CONDITIONS else "green", txt, now, now),
                     )
                     cid = cur.lastrowid
                     conn.commit()
                 launched, lmsg = False, ""
                 if args.get("auto_takeoff"):
                     if to_a.startswith("team:"):
-                        launched, lmsg = launch_team_cycle(to_a[5:])
+                        launched, lmsg = launch_team_cycle(to_a[5:], principal=eff_caller, caller_role=eff_role)
                     else:
-                        launched, lmsg = launch_bay_flight(to_a)
+                        launched, lmsg = launch_bay_flight(to_a, controller=ctrl_badge, caller_role=eff_role, clear_gate=False, trigger="mcp_cue")
                 out = {"ok": True, "id": cid, "launched": launched, "message": lmsg}
             elif tname == "memport_chat_post":
                 chan = str(args.get("channel", "ai-newsroom")).strip()
-                mid = post_chat_message(chan, str(args.get("sender", "Controller's Chair")), str(args["text"]), sender_kind="tower")
-                out = {"ok": True, "id": mid, "channel": chan}
+                sender_kind = "tower" if eff_role == "operator" else "agent"
+                mid = post_chat_message(chan, eff_caller, str(args["text"]), sender_kind=sender_kind)
+                out = {"ok": True, "id": mid, "channel": chan, "sender": eff_caller}
             elif tname == "memport_post_ticket":
                 with _DB_LOCK, get_db() as conn:
                     cur = conn.execute(
-                        "INSERT INTO tickets (created_by, capability, condition, title, body, ref, status, created_at, updated_at) VALUES ('controller-mcp', ?, ?, ?, ?, '', 'open', ?, ?)",
-                        (str(args.get("capability", "any")), str(args.get("condition", "green")), str(args["title"]), str(args.get("body") or args["title"]), now, now),
+                        "INSERT INTO tickets (created_by, capability, condition, title, body, ref, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 'open', ?, ?)",
+                        (eff_caller, str(args.get("capability", "any")), str(args.get("condition", "green")), str(args["title"]), str(args.get("body") or args["title"]), now, now),
                     )
                     tid = cur.lastrowid
                     conn.commit()
-                out = {"ok": True, "ticket_id": tid}
+                out = {"ok": True, "ticket_id": tid, "created_by": eff_caller}
             elif tname == "memport_claim_ticket":
                 tid = int(args["ticket_id"])
                 bid = str(args["bay_id"]).strip()
@@ -7185,7 +7375,10 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
                     cur = conn.execute("UPDATE tickets SET status = 'claimed', claimed_by = ?, updated_at = ? WHERE id = ? AND status = 'open'", (bid, now, tid))
                     conn.commit()
                     claimed = cur.rowcount == 1
-                out = {"ok": claimed, "ticket_id": tid, "claimed_by": bid}
+                launched, lmsg = False, ""
+                if claimed and bool(args.get("auto_launch", False)):
+                    launched, lmsg = launch_bay_flight(bid, ticket_id=tid, controller=ctrl_badge, caller_role=eff_role, clear_gate=False, trigger="mcp_ticket")
+                out = {"ok": claimed, "ticket_id": tid, "claimed_by": bid, "launched": launched, "message": lmsg}
             elif tname == "memport_wrap_up":
                 tid = str(args.get("team_id", "ai-newsroom"))
                 with _DB_LOCK, get_db() as conn:
@@ -7193,11 +7386,14 @@ def handle_memport_mcp(rpc: dict[str, Any]) -> dict[str, Any] | None:
                     conn.commit()
                 out = {"ok": True, "team_id": tid, "message": "Wrap-Up hops capped."}
             elif tname == "memport_hold_all":
-                if bool(args.get("hold")):
-                    _GLOBAL_HOLD.set()
+                if eff_role != "operator":
+                    out = {"ok": False, "error": "Forbidden: Operator token required to toggle Master HOLD ALL.", "global_hold": _GLOBAL_HOLD.is_set()}
                 else:
-                    _GLOBAL_HOLD.clear()
-                out = {"ok": True, "global_hold": _GLOBAL_HOLD.is_set()}
+                    if bool(args.get("hold")):
+                        _GLOBAL_HOLD.set()
+                    else:
+                        _GLOBAL_HOLD.clear()
+                    out = {"ok": True, "global_hold": _GLOBAL_HOLD.is_set()}
             elif tname == "memport_read_draft":
                 rel = str(args.get("rel_path", "")).strip()
                 if not rel:
@@ -7242,6 +7438,11 @@ class MemportHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' https: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        )
         for hk, hv in (extra_headers or {}).items():
             self.send_header(hk, hv)
         self.send_header("Connection", "keep-alive")
@@ -7316,24 +7517,46 @@ class MemportHandler(BaseHTTPRequestHandler):
                 return qtok
         return ""
 
-    def _require_auth(self, qs: dict[str, list[str]] | None = None) -> bool:
+    def _authenticate_token(self, supplied: str) -> tuple[str, str] | None:
+        """Bind (caller_role, caller_name) strictly from WHICH token matched — never from URL path or body!"""
+        tok = (supplied or "").strip()
+        if not tok:
+            return None
+        if hmac.compare_digest(tok, MEMPORT_OPERATOR_TOKEN):
+            return ("operator", MEMPORT_AUTH_PRINCIPAL)
+        if hmac.compare_digest(tok, MEMPORT_AGENT_TOKEN):
+            return ("agent", MEMPORT_AGENT_PRINCIPAL)
+        return None
+
+    def _require_auth(self, qs: dict[str, list[str]] | None = None) -> tuple[str, str] | None:
         supplied = self._extract_supplied_token(qs, allow_query=False)
-        if not supplied or not hmac.compare_digest(supplied, MEMPORT_AUTH_TOKEN):
+        ident = self._authenticate_token(supplied)
+        if ident is None:
             self._send_json(
                 {
-                    "error": "Unauthorized: missing or invalid Memport auth token. Provide Authorization: Bearer <token> or X-Memport-Token (or open the tokenized URL printed at startup).",
+                    "error": "Unauthorized: missing or invalid Memport auth token. Provide Authorization: Bearer <token> or X-Memport-Token (or open the tokenized Operator URL printed at startup).",
                     "auth_required": True,
                 },
                 401,
                 close_conn=True,
             )
-            return False
-        return True
+            return None
+        return ident
 
-    def _authenticated_caller(self, path: str = "") -> str:
-        if path in ("/mcp", "/api/mcp"):
-            return f"🛰 MCP ({MEMPORT_AUTH_PRINCIPAL})"
-        return MEMPORT_AUTH_PRINCIPAL
+    def _require_operator(self, caller_role: str, action: str = "this action") -> bool:
+        if caller_role == "operator":
+            return True
+        self._send_json(
+            {
+                "ok": False,
+                "error": f"Forbidden: Operator token required for {action} (agent tokens cannot alter gates, holds, hangar, bay config, or host settings).",
+                "required_role": "operator",
+                "caller_role": caller_role,
+            },
+            403,
+            close_conn=True,
+        )
+        return False
 
     def do_OPTIONS(self) -> None:
         if not self._check_host_and_origin():
@@ -7371,19 +7594,29 @@ class MemportHandler(BaseHTTPRequestHandler):
             if not idx.exists():
                 self._send_html("<h1>Proto-Memport index.html missing</h1>", 500)
                 return
-            extra_hdrs: dict[str, str] = {}
             qtok = (qs.get("token", [""])[0] or "").strip()
-            if qtok and hmac.compare_digest(qtok, MEMPORT_AUTH_TOKEN):
-                extra_hdrs["Set-Cookie"] = f"memport_token={MEMPORT_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Strict"
-            self._send_html(idx.read_text(encoding="utf-8"), extra_headers=extra_hdrs)
+            if qtok:
+                # Server-side 302 redirect sets HttpOnly SameSite=Strict cookie (operator token ONLY) and scrubs ?token= before any JS runs!
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                if hmac.compare_digest(qtok, MEMPORT_OPERATOR_TOKEN):
+                    self.send_header("Set-Cookie", f"memport_token={MEMPORT_OPERATOR_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                return
+            self._send_html(idx.read_text(encoding="utf-8"))
             return
 
         # Every /api/*, /drafts/*, /feed.xml, and /feeds/* route requires per-launch auth token
-        if not self._require_auth(qs):
+        ident = self._require_auth(qs)
+        if not ident:
             return
+        auth_role, auth_caller = ident
 
         if path == "/api/health":
-            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.9", "secret_guard": True, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
+            self._send_json({"status": "ok", "service": "proto-memport", "version": "0.9.10", "caller_role": auth_role, "caller": auth_caller, "secret_guard": True, "global_hold": _GLOBAL_HOLD.is_set(), "membraine_ok": MEMBRAINE.check_health(), "cf_configured": cf_configured(), "mcp_endpoint": "/mcp", "time": utc_now()})
             return
 
         if path == "/api/clearance-log":
@@ -7404,6 +7637,8 @@ class MemportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/desk":
+            if not self._require_operator(auth_role, "accessing private Managing Editor Desk"):
+                return
             with _DB_LOCK, get_db() as conn:
                 dms = [
                     dict(r)
@@ -7711,33 +7946,44 @@ class MemportHandler(BaseHTTPRequestHandler):
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # POST /api/auth/session — Exchange valid token for HttpOnly SameSite=Strict cookie (for UI unlock modal)
+        # POST /api/auth/session — Exchange valid OPERATOR token for HttpOnly SameSite=Strict cookie (for UI unlock modal)
         if path == "/api/auth/session":
             body = self._read_json_body()
             supplied = str(body.get("token") or "").strip() or self._extract_supplied_token(qs)
-            if not supplied or not hmac.compare_digest(supplied, MEMPORT_AUTH_TOKEN):
+            ident_s = self._authenticate_token(supplied)
+            if not ident_s:
                 self._send_json({"ok": False, "error": "Invalid auth token"}, 401, close_conn=True)
                 return
-            raw = json.dumps({"ok": True, "principal": MEMPORT_AUTH_PRINCIPAL}).encode("utf-8")
+            s_role, s_principal = ident_s
+            if s_role != "operator":
+                self._send_json(
+                    {"ok": False, "error": "Forbidden: Operator token required for browser UI session (agent tokens cannot unlock the Operator Flight Deck)."},
+                    403,
+                    close_conn=True,
+                )
+                return
+            raw = json.dumps({"ok": True, "principal": s_principal, "role": "operator"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Set-Cookie", f"memport_token={MEMPORT_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+            self.send_header("Set-Cookie", f"memport_token={MEMPORT_OPERATOR_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
             self.wfile.write(raw)
             return
 
-        if not self._require_auth(qs):
+        ident = self._require_auth(qs)
+        if not ident:
             return
+        auth_role, auth_caller = ident
+        ctrl_badge = f"👤 {auth_caller}" if auth_role == "operator" else f"🤖 {auth_caller}"
         body = self._read_json_body()
         now = utc_now()
-        auth_caller = self._authenticated_caller(path)
 
         # POST /mcp (and /api/mcp) — Native Streamable-HTTP MCP server for Antigravity Desktop, Claude Code, and trusted agents!
         if path in ("/mcp", "/api/mcp"):
-            resp_obj = handle_memport_mcp(body)
+            resp_obj = handle_memport_mcp(body, caller_role=auth_role, caller_name=auth_caller)
             if resp_obj is None:
                 self.send_response(202)
                 self.send_header("Content-Length", "0")
@@ -7746,6 +7992,41 @@ class MemportHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             self._send_json(resp_obj, 200, close_conn=True)
+            return
+
+        # Enforce Operator-only RBAC on governance, bay/hangar/blueprint mutation, host editor, desk, and destructive routes
+        _is_operator_only_post = (
+            path in (
+                "/api/hold-all",
+                "/api/hangar",
+                "/api/bays",
+                "/api/teams",
+                "/api/schedules",
+                "/api/resources",
+                "/api/settings/editor",
+                "/api/drafts/open-external",
+                "/api/drafts/save",
+                "/api/drafts/status",
+                "/api/chat/ambient",
+                "/api/chat/ambient/timeout",
+                "/api/chat/clear",
+                "/api/comms/clear",
+                "/api/desk/notes",
+                "/api/desk/dm-read",
+                "/api/desk/dm-reply",
+                "/api/cloudflare/settings",
+                "/api/cloudflare/pin",
+                "/api/cloudflare/simulate-429",
+                "/api/cloudflare/reset-gauge",
+            )
+            or bool(re.match(r"^/api/hangar/[^/]+/load$", path))
+            or bool(re.match(r"^/api/bay/[^/]+/(?:config|park)$", path))
+            or bool(re.match(r"^/api/blueprints/[^/]+/deploy$", path))
+            or bool(re.match(r"^/api/team/[^/]+/(?:resume|park|rollout|mode|settings|hold-the-presses|resume-stash|discard-stash|ack|fresh-day|feeds(?:/\d+/toggle)?)$", path))
+            or bool(re.match(r"^/api/tasklists/item/\d+/clear-gate$", path))
+            or bool(re.match(r"^/api/(?:resources|schedules)/\d+/toggle$", path))
+        )
+        if _is_operator_only_post and not self._require_operator(auth_role, f"POST {path}"):
             return
 
         # POST /api/chat/ambient — Configure/toggle Ambient Room Listener (OFF / ON / Auto-Delay-1m) & Speaking Chips
@@ -7972,8 +8253,13 @@ class MemportHandler(BaseHTTPRequestHandler):
         # POST /api/chat — Discord-style Team Chat Room message (+ @mention live pilot/team dispatch!)
         if path == "/api/chat":
             chan = str(body.get("channel", "ai-newsroom")).strip() or "ai-newsroom"
-            sender = str(body.get("sender", "Managing Editor")).strip() or "Managing Editor"
-            sender_kind = str(body.get("sender_kind", "human")).strip().lower() or "human"
+            if auth_role == "operator":
+                sender = str(body.get("sender") or auth_caller).strip() or auth_caller
+                sender_kind = str(body.get("sender_kind", "human")).strip().lower() or "human"
+            else:
+                # Agent tokens cannot spoof human messages or trigger human-only @mention room blasts
+                sender = auth_caller
+                sender_kind = "agent"
             text = str(body.get("text", "")).strip()
             if not text:
                 self._send_json({"error": "text is required"}, 400)
@@ -8180,20 +8466,24 @@ class MemportHandler(BaseHTTPRequestHandler):
             tools = body.get("tools") if isinstance(body.get("tools"), list) else DEFAULT_TOOLS_BY_ROLE.get(role, DEFAULT_TOOLS_BY_ROLE["generalist"])
             acls = classify_aircraft(model)["badge"]
             with _DB_LOCK, get_db() as conn:
+                prev_h = conn.execute("SELECT hold_gate, local_only, auto_claim FROM hangar WHERE pilot_id = ?", (pid,)).fetchone()
+                eff_hg = (1 if body["hold_gate"] else 0) if "hold_gate" in body else (int(prev_h["hold_gate"] or 0) if prev_h else 0)
+                eff_lo = (1 if body["local_only"] else 0) if "local_only" in body else (int(prev_h["local_only"] or 0) if prev_h else 0)
+                eff_ac = (1 if body["auto_claim"] else 0) if "auto_claim" in body else (int(prev_h["auto_claim"] or 0) if prev_h else 0)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO hangar
                       (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
-                       fuel_preset, num_predict, tools_json, description, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       fuel_preset, num_predict, tools_json, description, created_at, hold_gate, auto_claim, local_only)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (pid, label or pid, role, f"{role},general", cart_id, model, acls, fp, npt, json.dumps(tools), str(body.get("description", "")).strip(), now),
+                    (pid, label or pid, role, f"{role},general", cart_id, model, acls, fp, npt, json.dumps(tools), str(body.get("description", "")).strip(), now, eff_hg, eff_ac, eff_lo),
                 )
                 conn.commit()
-            self._send_json({"ok": True, "pilot_id": pid}, 201)
+            self._send_json({"ok": True, "pilot_id": pid, "hold_gate": bool(eff_hg), "local_only": bool(eff_lo)}, 201)
             return
 
-        # POST /api/hangar/<pilot_id>/load — Load a Hangar pilot into an open worker Flight Bay slot (max 10)
+        # POST /api/hangar/<pilot_id>/load — Load a Hangar pilot into an open worker Flight Bay slot (max 10; preserves armed hold_gate & local_only!)
         m_hl = re.match(r"^/api/hangar/([^/]+)/load$", path)
         if m_hl:
             pid = urllib.parse.unquote(m_hl.group(1))
@@ -8205,33 +8495,36 @@ class MemportHandler(BaseHTTPRequestHandler):
                     return
                 p = dict(prow)
                 count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
-                exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (pid,)).fetchone()
-                if not exists and count >= 10:
+                existing_bay = conn.execute("SELECT slot, hold_gate, local_only FROM bays WHERE bay_id = ?", (pid,)).fetchone()
+                if not existing_bay and count >= 10:
                     self._send_json({"error": "All 10 worker bays are full — park an unused bay back to Hangar first."}, 409)
                     return
-                slot = _next_open_slots(conn, 1)[0]
+                slot = int(existing_bay["slot"]) if (existing_bay and existing_bay["slot"]) else _next_open_slots(conn, 1)[0]
+                # Monotonic safety preservation: reloading a bay from Hangar NEVER disarms an existing hold_gate or local_only lock!
+                eff_hold_gate = max(int(existing_bay["hold_gate"] or 0) if existing_bay else 0, int(p.get("hold_gate") or 0))
+                eff_local_only = max(int(existing_bay["local_only"] or 0) if existing_bay else 0, int(p.get("local_only") or 0))
                 agent_id = f"{_model_slug(p['model'])}/{pid}" if not p["model"].startswith("external/") else pid
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO bays
                       (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
                        status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
-                       team_id, is_tower, hold_gate, fuel_preset, num_predict, tools_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
+                       team_id, is_tower, hold_gate, local_only, fuel_preset, num_predict, tools_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         pid, slot, p["label"], p["role"], p["capabilities"], p["cart_id"], agent_id, p["model"],
                         f"Loaded from Hangar ({p['model']} · {p['aircraft_class']}) — ready for takeoff",
-                        int(p.get("auto_claim") or 0), team_id, int(p.get("hold_gate") or 0),
+                        int(p.get("auto_claim") or 0), team_id, eff_hold_gate, eff_local_only,
                         p["fuel_preset"], p["num_predict"], p["tools_json"], now,
                     ),
                 )
                 conn.commit()
-            append_flight_log(pid, "LOADED", f"Loaded from Hangar into Bay {slot} ({p['model']})")
-            self._send_json({"ok": True, "bay_id": pid, "slot": slot}, 201)
+            append_flight_log(pid, "LOADED", f"Loaded from Hangar into Bay {slot} ({p['model']}, hold_gate={eff_hold_gate}, local_only={eff_local_only})")
+            self._send_json({"ok": True, "bay_id": pid, "slot": slot, "hold_gate": bool(eff_hold_gate), "local_only": bool(eff_local_only)}, 201)
             return
 
-        # POST /api/bay/<bay_id>/park — Park a worker bay back into the Hangar (preserves profile & Membot cart!)
+        # POST /api/bay/<bay_id>/park — Park a worker bay back into the Hangar (preserves profile, hold_gate, local_only & Membot cart!)
         m_park = re.match(r"^/api/bay/([^/]+)/park$", path)
         if m_park:
             bay_id = urllib.parse.unquote(m_park.group(1))
@@ -8248,15 +8541,15 @@ class MemportHandler(BaseHTTPRequestHandler):
                     """
                     INSERT OR REPLACE INTO hangar
                       (pilot_id, label, role, capabilities, cart_id, model, aircraft_class,
-                       fuel_preset, num_predict, tools_json, description, created_at, hold_gate, auto_claim)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       fuel_preset, num_predict, tools_json, description, created_at, hold_gate, auto_claim, local_only)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         b["bay_id"], b["label"], b["role"], b.get("capabilities", "general"), b["cart_id"],
                         b.get("model", DEFAULT_MODEL), classify_aircraft(b.get("model", DEFAULT_MODEL))["badge"],
                         b.get("fuel_preset", "standard"), int(b.get("num_predict") or 1536),
                         b.get("tools_json") or "[]", f"Parked from Bay {b['slot']} (cart {b['cart_id']} preserved).", now,
-                        int(b.get("hold_gate") or 0), int(b.get("auto_claim") or 0),
+                        int(b.get("hold_gate") or 0), int(b.get("auto_claim") or 0), int(b.get("local_only") or 0),
                     ),
                 )
                 conn.execute("DELETE FROM bays WHERE bay_id = ?", (bay_id,))
@@ -8428,7 +8721,7 @@ class MemportHandler(BaseHTTPRequestHandler):
                     brief,
                     steps_text=str(body.get("steps_text") or ""),
                     raw_items=body.get("items") if isinstance(body.get("items"), list) else None,
-                    created_by=str(body.get("controller") or body.get("principal") or "Managing Editor"),
+                    created_by=auth_caller,
                 )
                 self._send_json(res, 201)
             except ValueError as exc:
@@ -8510,7 +8803,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             fp = body.get("fuel_preset")
             np_raw = body.get("num_predict")
             np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
-            ok, msg = launch_team_cycle(tid, brief=brief, num_predict_override=np_ov, principal=principal)
+            ok, msg = launch_team_cycle(tid, brief=brief, num_predict_override=np_ov, principal=principal, caller_role=auth_role)
             self._send_json({"ok": ok, "team_id": tid, "message": msg}, 202 if ok else 409)
             return
 
@@ -8573,11 +8866,11 @@ class MemportHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "team_id": tid, "mode": mode})
             return
 
-        # POST /api/team/<team_id>/resume — clear Hold-at-Gate and launch pending bay
+        # POST /api/team/<team_id>/resume — clear Hold-at-Gate and launch pending bay (Operator only)
         m_tr = re.match(r"^/api/team/([^/]+)/resume$", path)
         if m_tr:
             tid = urllib.parse.unquote(m_tr.group(1))
-            ok, msg = resume_team_gate(tid)
+            ok, msg = resume_team_gate(tid, controller=ctrl_badge)
             self._send_json({"ok": ok, "team_id": tid, "message": msg}, 202 if ok else 409)
             return
 
@@ -8754,19 +9047,21 @@ class MemportHandler(BaseHTTPRequestHandler):
             agent_id = f"{_model_slug(model)}/{bay_id}" if not model.startswith("external/") else bay_id
             with _DB_LOCK, get_db() as conn:
                 count = conn.execute("SELECT COUNT(*) FROM bays WHERE is_tower = 0").fetchone()[0]
-                exists = conn.execute("SELECT 1 FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
-                if not exists and count >= 10:
+                existing_bay = conn.execute("SELECT slot, hold_gate, local_only FROM bays WHERE bay_id = ?", (bay_id,)).fetchone()
+                if not existing_bay and count >= 10:
                     self._send_json({"error": "All 10 worker flight bays are occupied. Clear a bay first."}, 409)
                     return
                 max_slot = conn.execute("SELECT COALESCE(MAX(slot), 0) FROM bays WHERE is_tower = 0").fetchone()[0]
-                slot = int(body.get("slot", max_slot + 1))
+                slot = int(existing_bay["slot"]) if (existing_bay and existing_bay["slot"]) else int(body.get("slot", max_slot + 1))
+                eff_hg = max(int(existing_bay["hold_gate"] or 0) if existing_bay else 0, 1 if body.get("hold_gate") else 0)
+                eff_lo = max(int(existing_bay["local_only"] or 0) if existing_bay else 0, 1 if body.get("local_only") else 0)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO bays
                       (bay_id, slot, label, role, capabilities, cart_id, agent_id, model, conv_id,
                        status, ticker, last_thought, auto_claim, runs_count, last_run_sec, hot_json,
-                       team_id, is_tower, hold_gate, fuel_preset, num_predict, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, 0, ?, ?, ?)
+                       team_id, is_tower, hold_gate, local_only, fuel_preset, num_predict, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 'READY', ?, '', ?, 0, 0.0, '[]', ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         bay_id,
@@ -8780,6 +9075,8 @@ class MemportHandler(BaseHTTPRequestHandler):
                         f"Docked ({model} · {fp} {np_tok} tok) — ready for takeoff",
                         auto_claim,
                         team_id,
+                        eff_hg,
+                        eff_lo,
                         fp,
                         np_tok,
                         now,
@@ -8941,7 +9238,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             fp = body.get("fuel_preset")
             np_raw = body.get("num_predict")
             np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
-            confirm_tower = bool(body.get("confirm_tower", False))
+            confirm_tower = bool(body.get("confirm_tower", False)) if auth_role == "operator" else False
             if _is_tower_bay(bay_id) and not confirm_tower:
                 self._send_json(
                     {
@@ -8958,11 +9255,12 @@ class MemportHandler(BaseHTTPRequestHandler):
                 mission=mission,
                 ticket_id=int(ticket_id) if ticket_id else None,
                 num_predict_override=np_ov,
-                override_hold=bool(body.get("override_hold", False)),
+                override_hold=(bool(body.get("override_hold", False)) if auth_role == "operator" else False),
                 confirm_tower=confirm_tower,
                 upgrade_on_retry=bool(body.get("upgrade_on_retry", False)),
-                controller=f"👤 {auth_caller}",
-                clear_gate=bool(body.get("clear_gate", False)),
+                controller=ctrl_badge,
+                caller_role=auth_role,
+                clear_gate=(bool(body.get("clear_gate", False)) if auth_role == "operator" else False),
                 trigger="manual",
             )
             self._send_json({"ok": ok, "bay_id": bay_id, "message": msg, "requires_gate_clear": (not ok and "Hold-at-Gate" in msg)}, 202 if ok else 409)
@@ -8993,9 +9291,10 @@ class MemportHandler(BaseHTTPRequestHandler):
                 bay_id,
                 mission=retry_mission,
                 num_predict_override=target_tok,
-                override_hold=bool(body.get("override_hold", False)),
-                controller=f"👤 {auth_caller}",
-                clear_gate=bool(body.get("clear_gate", False)),
+                override_hold=(bool(body.get("override_hold", False)) if auth_role == "operator" else False),
+                controller=ctrl_badge,
+                caller_role=auth_role,
+                clear_gate=(bool(body.get("clear_gate", False)) if auth_role == "operator" else False),
                 trigger="refuel_retry",
             )
             self._send_json(
@@ -9073,7 +9372,7 @@ class MemportHandler(BaseHTTPRequestHandler):
 
         # POST /api/comms — push an intra-agent message or [Encourage]/[Elaborate]/[Order]
         if path == "/api/comms":
-            from_agent = str(body.get("from_agent", "managing-editor")).strip() or "managing-editor"
+            from_agent = (str(body.get("from_agent") or auth_caller).strip() or auth_caller) if auth_role == "operator" else auth_caller
             to_agent = str(body.get("to_agent", "all")).strip() or "all"
             kind = str(body.get("kind", "message")).strip().lower()
             condition = str(body.get("condition", "green")).strip().lower()
@@ -9109,9 +9408,9 @@ class MemportHandler(BaseHTTPRequestHandler):
                 np_ov = resolve_fuel_tokens(fp, np_raw)[1] if (fp or np_raw) else None
                 if to_agent.startswith("team:"):
                     tid = to_agent[len("team:") :].strip()
-                    launched, launch_msg = launch_team_cycle(tid, brief="", num_predict_override=np_ov)
+                    launched, launch_msg = launch_team_cycle(tid, brief="", num_predict_override=np_ov, principal=auth_caller, caller_role=auth_role)
                 elif not _is_tower_bay(to_agent):
-                    launched, launch_msg = launch_bay_flight(to_agent, num_predict_override=np_ov)
+                    launched, launch_msg = launch_bay_flight(to_agent, num_predict_override=np_ov, controller=ctrl_badge, caller_role=auth_role, clear_gate=False, trigger="comms_cue")
             self._send_json(
                 {
                     "ok": True,
@@ -9227,7 +9526,7 @@ class MemportHandler(BaseHTTPRequestHandler):
             if not bay_id:
                 self._send_json({"error": "bay_id is required"}, 400)
                 return
-            if _is_tower_bay(bay_id) and not bool(body.get("confirm_tower", False)):
+            if _is_tower_bay(bay_id) and not (bool(body.get("confirm_tower", False)) if auth_role == "operator" else False):
                 self._send_json(
                     {
                         "ok": False,
@@ -9253,11 +9552,14 @@ class MemportHandler(BaseHTTPRequestHandler):
                 f"Claimed Job Ticket #{tid}" + (f" (+ staged steering note: {mission_note[:90]})" if mission_note else ""),
             )
             eff_mission = f"[STAGED PRE-FLIGHT STEERING NOTE FROM ATC] {mission_note}" if mission_note else ""
-            launched, launch_msg = (launch_bay_flight(bay_id, mission=eff_mission, ticket_id=tid) if auto_launch else (False, ""))
+            launched, launch_msg = (
+                launch_bay_flight(bay_id, mission=eff_mission, ticket_id=tid, controller=ctrl_badge, caller_role=auth_role, clear_gate=False, trigger="ticket_claim")
+                if auto_launch else (False, "")
+            )
             self._send_json({"ok": True, "id": tid, "claimed_by": bay_id, "launched": launched, "with_staged_note": bool(mission_note), "message": launch_msg})
             return
 
-        # POST /api/tickets/<id>/pause — Pause or Resume a Job Ticket directly from its card
+        # POST /api/tickets/<id>/pause — Pause or Resume a Job Ticket directly from its card (NEVER alters bays.hold_gate!)
         m_tpause = re.match(r"^/api/tickets/(\d+)/pause$", path)
         if m_tpause:
             tid = int(m_tpause.group(1))
@@ -9276,27 +9578,33 @@ class MemportHandler(BaseHTTPRequestHandler):
                     )
                     if claimed_by and not _is_tower_bay(claimed_by):
                         conn.execute(
-                            "UPDATE bays SET hold_gate = 1, ticker = ?, updated_at = ? WHERE bay_id = ?",
-                            (f"Paused on Ticket #{tid} — holding at gate", now, claimed_by),
+                            "UPDATE bays SET ticker = ?, updated_at = ? WHERE bay_id = ?",
+                            (f"Ticket #{tid} paused from Job Board", now, claimed_by),
                         )
                     conn.commit()
                     if claimed_by:
-                        append_flight_log(claimed_by, "TICKET_PAUSE", f"Ticket #{tid} paused from Job Board (Hold at Gate armed).", level="WARN")
-                    self._send_json({"ok": True, "id": tid, "status": "paused", "message": f"⏸ Ticket #{tid} paused" + (f" ({claimed_by} held at gate)" if claimed_by else "")})
+                        append_flight_log(claimed_by, "TICKET_PAUSE", f"Ticket #{tid} paused from Job Board (bay hold_gate setting preserved).", level="WARN")
+                    self._send_json({"ok": True, "id": tid, "status": "paused", "message": f"⏸ Ticket #{tid} paused"})
                 else:
                     next_st = "claimed" if claimed_by else "open"
                     conn.execute(
                         "UPDATE tickets SET status = ?, updated_at = ? WHERE id = ?",
                         (next_st, now, tid),
                     )
-                    if claimed_by and not _is_tower_bay(claimed_by):
-                        conn.execute("UPDATE bays SET hold_gate = 0, updated_at = ? WHERE bay_id = ?", (now, claimed_by))
                     conn.commit()
                     relaunched = False
+                    relaunch_msg = ""
                     if claimed_by and bool(body.get("relaunch", True)):
                         _CANCELLED_TICKETS.discard(tid)
-                        relaunched, _ = launch_bay_flight(claimed_by, ticket_id=tid)
-                    self._send_json({"ok": True, "id": tid, "status": next_st, "relaunched": relaunched, "message": f"▶ Ticket #{tid} resumed ({next_st})"})
+                        relaunched, relaunch_msg = launch_bay_flight(
+                            claimed_by,
+                            ticket_id=tid,
+                            controller=ctrl_badge,
+                            caller_role=auth_role,
+                            clear_gate=False,
+                            trigger="ticket_resume",
+                        )
+                    self._send_json({"ok": True, "id": tid, "status": next_st, "relaunched": relaunched, "relaunch_message": relaunch_msg, "message": f"▶ Ticket #{tid} resumed ({next_st})"})
             return
 
         # POST /api/tickets/<id>/update — Modify a Job Ticket (and optionally steer the assigned bay mid-flight!)
@@ -9394,7 +9702,11 @@ class MemportHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if not self._check_host_and_origin():
             return
-        if not self._require_auth():
+        ident = self._require_auth()
+        if not ident:
+            return
+        auth_role, _ = ident
+        if not self._require_operator(auth_role, f"DELETE {self.path}"):
             return
         parsed = urllib.parse.urlparse(self.path)
         m_sdel = re.match(r"^/api/schedules/(\d+)$", parsed.path)
@@ -9483,10 +9795,11 @@ def main() -> int:
 
     srv = QuietThreadingHTTPServer((args.host, args.port), MemportHandler)
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::", "") else args.host
-    print(f"Proto-Memport v0.9.9 ATC listening on http://{args.host}:{args.port}", flush=True)
-    print(f"  Open URL   : http://{display_host}:{args.port}/?token={MEMPORT_AUTH_TOKEN}", flush=True)
-    print(f"  Auth Token : {MEMPORT_AUTH_TOKEN_SOURCE} (required on /api/* & /mcp via Authorization: Bearer)", flush=True)
-    print(f"  Security   : fail-closed secret_guard=ON · Host/Origin guard=ON · Gate enforced inside launch_bay_flight", flush=True)
+    print(f"Proto-Memport v0.9.10 ATC listening on http://{args.host}:{args.port}", flush=True)
+    print(f"  Operator UI: http://{display_host}:{args.port}/?token={MEMPORT_OPERATOR_TOKEN}", flush=True)
+    print(f"  Operator Tk: {MEMPORT_OPERATOR_TOKEN_SOURCE} (human/UI/full ATC authority; HttpOnly cookie)", flush=True)
+    print(f"  Agent Token: {MEMPORT_AGENT_TOKEN} ({MEMPORT_AGENT_TOKEN_SOURCE}; least-privilege MCP/agent — cannot clear gates or HOLD ALL)", flush=True)
+    print(f"  Security   : fail-closed secret_guard=ON · Host/Origin/CSP=ON · Dual-token RBAC=ON · Sanitized Markdown HTML=ON", flush=True)
     print(f"  Native MCP : http://{display_host}:{args.port}/mcp", flush=True)
     print(f"  Membot MCP : {BRIDGE.url}", flush=True)
     print(f"  Membraine  : {MEMBRAINE.sse_url} ({'ONLINE' if MEMBRAINE.check_health(force=True) else 'offline'})", flush=True)

@@ -1957,20 +1957,20 @@
     </div>
   </div>
 
-  <!-- PER-LAUNCH AUTH TOKEN UNLOCK MODAL (v0.9.9 SECURITY HARDENING) -->
+  <!-- OPERATOR AUTH TOKEN UNLOCK MODAL (v0.9.10 DUAL-TOKEN + PURE HTTPONLY COOKIE) -->
   <div id="authModalBackdrop" class="modal-backdrop" aria-modal="true" role="dialog" style="z-index:9999">
     <div class="modal-card" style="width:min(460px,95vw);border-color:var(--cyan);box-shadow:0 24px 64px rgba(0,0,0,.85)">
       <div class="modal-hdr" style="color:#e0f2fe">
-        <span>🔐 Memport Access Token Required</span>
+        <span>🔐 Memport Operator Token Required</span>
       </div>
       <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
         <div style="font-size:12px;color:#cbd5e1;line-height:1.5">
-          Every Memport API &amp; MCP route requires the per-launch access token printed in your server terminal (or <code>MEMPORT_API_TOKEN</code> in <code>.env</code>) to block cross-origin browser attacks.
+          Memport binds your browser session with an <code>HttpOnly; SameSite=Strict</code> cookie using the <b>Operator Token</b> printed in your server terminal (or <code>MEMPORT_OPERATOR_TOKEN</code> / <code>MEMPORT_API_TOKEN</code> in <code>.env</code>). Tokens are never stored in browser JS or <code>sessionStorage</code>.
         </div>
         <div style="font-size:11px;color:var(--muted)">
-          Tip: Opening the clickable <code>http://127.0.0.1:8350/?token=…</code> link printed at startup unlocks automatically.
+          Tip: Opening the clickable <code>http://127.0.0.1:8350/?token=…</code> Operator URL printed at startup sets the cookie server-side and redirects cleanly to <code>/</code>.
         </div>
-        <input id="authTokenInput" type="password" style="width:100%;font-family:var(--mono)" placeholder="Paste Memport auth token…" autocomplete="off" />
+        <input id="authTokenInput" type="password" style="width:100%;font-family:var(--mono)" placeholder="Paste Memport Operator token…" autocomplete="off" />
         <div id="authModalErr" style="font-size:11px;color:var(--red);display:none"></div>
       </div>
       <div class="modal-ftr">
@@ -2080,30 +2080,7 @@
       $('clockPill').textContent = new Date().toLocaleTimeString([], { hour12: false });
     }, 1000);
 
-    const MEMPORT_TOKEN_KEY = 'memport_auth_token_v1';
-    function getMemportToken() {
-      try { return sessionStorage.getItem(MEMPORT_TOKEN_KEY) || ''; } catch (_) { return ''; }
-    }
-    function setMemportToken(tok) {
-      try {
-        if (tok) sessionStorage.setItem(MEMPORT_TOKEN_KEY, tok);
-        else sessionStorage.removeItem(MEMPORT_TOKEN_KEY);
-      } catch (_) {}
-    }
-    // Bootstrap per-launch token from ?token=... URL on startup & immediately scrub it from the browser address bar!
-    (() => {
-      try {
-        const sp = new URLSearchParams(window.location.search);
-        const qtok = (sp.get('token') || '').trim();
-        if (qtok) {
-          setMemportToken(qtok);
-          sp.delete('token');
-          const cleanUrl = window.location.pathname + (sp.toString() ? `?${sp.toString()}` : '') + window.location.hash;
-          window.history.replaceState({}, '', cleanUrl);
-        }
-      } catch (_) {}
-    })();
-
+    // Pure HttpOnly; SameSite=Strict cookie authentication — tokens are NEVER held in JS or sessionStorage!
     function showAuthModal(msg = '') {
       const bd = $('authModalBackdrop');
       if (!bd) return;
@@ -2118,20 +2095,20 @@
 
     async function submitAuthToken() {
       const tok = ($('authTokenInput')?.value || '').trim();
-      if (!tok) return showAuthModal('Please paste the Memport auth token printed in your terminal.');
+      if (!tok) return showAuthModal('Please paste the Memport Operator token printed in your terminal.');
       const r = await fetch('/api/auth/session', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Memport-Token': tok },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', 'X-Memport-Client': 'ui' },
         body: JSON.stringify({ token: tok }),
       });
       const data = await r.json().catch(() => ({}));
       if (!r.ok || !data.ok) {
-        return showAuthModal(data.error || 'Invalid token — check the startup URL in your terminal.');
+        return showAuthModal(data.error || 'Invalid Operator token — check the startup URL in your terminal.');
       }
-      setMemportToken(tok);
       $('authTokenInput').value = '';
       $('authModalBackdrop')?.classList.remove('open');
-      toast('🔓 Memport Flight Deck unlocked!');
+      toast('🔓 Memport Flight Deck unlocked (HttpOnly cookie session)!');
       await refreshState(true);
     }
 
@@ -2139,15 +2116,11 @@
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 15000);
       try {
-        const hdrs = { ...(opts.headers || {}) };
-        const tok = getMemportToken();
-        if (tok && !hdrs['X-Memport-Token'] && !hdrs['Authorization']) {
-          hdrs['X-Memport-Token'] = tok;
-        }
-        const res = await fetch(path, { ...opts, headers: hdrs, signal: ctrl.signal });
+        const hdrs = { 'X-Memport-Client': 'ui', ...(opts.headers || {}) };
+        const res = await fetch(path, { credentials: 'same-origin', ...opts, headers: hdrs, signal: ctrl.signal });
         if (res.status === 401) {
           showAuthModal('');
-          return { ok: false, auth_required: true, error: 'Unauthorized — enter Memport access token.' };
+          return { ok: false, auth_required: true, error: 'Unauthorized — enter Memport Operator token.' };
         }
         return await res.json();
       } finally {
@@ -4866,7 +4839,13 @@
         if (s.startsWith('<!--') && s.endsWith('-->')) continue;
         const imgM = s.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
         if (imgM) {
-          out.push(`<img src="${esc(imgM[2])}" alt="${esc(imgM[1])}" style="max-width:100%;border-radius:8px;margin:6px 0" />`);
+          const rawSrc = imgM[2].trim();
+          const safeSrc = ((rawSrc.startsWith('/drafts/') && !rawSrc.includes('..') && !rawSrc.includes('\\')) || /^https:\/\//i.test(rawSrc)) ? rawSrc : '';
+          if (safeSrc) {
+            out.push(`<img src="${esc(safeSrc)}" alt="${esc(imgM[1])}" style="max-width:100%;border-radius:8px;margin:6px 0" />`);
+          } else {
+            out.push(`<p style="margin:0 0 8px;color:var(--muted)">[Blocked image URL: ${esc(rawSrc)}]</p>`);
+          }
           continue;
         }
         if (s.startsWith('### ')) { out.push(`<h3>${esc(s.slice(4))}</h3>`); continue; }
@@ -4874,7 +4853,7 @@
         if (s.startsWith('# ')) { out.push(`<h1>${esc(s.slice(2))}</h1>`); continue; }
         if (s === '---' || s === '***') { out.push('<hr style="border-color:var(--border);margin:10px 0"/>'); continue; }
         let htmlLn = esc(ln)
-          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s"'<>]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
           .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
           .replace(/\*([^*]+)\*/g, '<em>$1</em>')
           .replace(/`([^`]+)`/g, '<code>$1</code>');

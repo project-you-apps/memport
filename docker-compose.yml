@@ -43,7 +43,8 @@ services:
     environment:
       MEMPORT_MEMBOT_URL: http://membot:8000/mcp
       MEMBOT_API_KEY: ${MEMBOT_API_KEY:?Set MEMBOT_API_KEY in .env}
-      MEMPORT_API_TOKEN: ${MEMPORT_API_TOKEN:-}
+      MEMPORT_OPERATOR_TOKEN: ${MEMPORT_OPERATOR_TOKEN:-${MEMPORT_API_TOKEN:-}}
+      MEMPORT_AGENT_TOKEN: ${MEMPORT_AGENT_TOKEN:-}
       MEMPORT_PRINCIPAL: ${MEMBOT_PRINCIPAL:-Memport Operator}
       MEMPORT_OLLAMA_URL: ${MEMPORT_OLLAMA_URL:-http://host.docker.internal:11434}
       MEMPORT_MEMBRAINE_URL: ${MEMPORT_MEMBRAINE_URL:-http://host.docker.internal:8300/sse}
