@@ -36,7 +36,7 @@ class GuardResult:
 
 _PLACEHOLDER_RE = re.compile(
     r"(?i)^(?:"
-    r"your[_-]?.*|example[_-]?.*|changeme.*|placeholder.*|dummy.*|fake.*|"
+    r"your[_-]?.*|example[_-]?.*|change[_-]?me.*|placeholder.*|dummy.*|fake.*|"
     r"test[_-]?(?:key|token|secret).*|redacted.*|\[redacted[^\]]*\]|"
     r"x{6,}|0{8,}|\*{4,}|<[^>]+>|\{[^}]+\}|\$[A-Za-z0-9_{}]+|"
     r"none|null|true|false|unset|empty|todo"
