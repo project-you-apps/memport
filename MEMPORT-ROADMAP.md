@@ -1,6 +1,6 @@
 # Memport Mission Control — Living Roadmap & Design Notes
 
-*Last updated: 2026-12-15 · Compiled from live dogfooding of Proto-Memport v0.2 + Membot (`8250`) + local `gemma4:31b`*
+*Last updated: 2026-12-28 · Living roadmap from Proto-Memport v0.2 through hardened v0.9.11 and the `v1.x` series*
 
 ---
 
@@ -144,5 +144,15 @@ Eliminate both **prompt bloat** and **cart bloat** over long sessions by wiring 
 
 ---
 
-## 6. Fun Meta-Experiment Backlog
+## 6. The `v1.x` Series — Production Backbone, Consumer Front Door & Proof of Memory
+
+Following the `v0.9.9 → v0.9.11` security hardening sprint (dual-token RBAC, monotonic `Hold at Gate` preservation, pure `HttpOnly` cookie auth, per-request Nonce CSP + local-only `img-src`, allowlist Markdown HTML sanitization, owner-only `0600` token file, fail-closed `secret_guard.py`, and 1-command air-gapped Docker Compose starter kit), the `v1.x` series focuses on three major arcs:
+
+- **`v1.0` — Production Backbone:** Refactor the single-file prototype into clean, zero-dependency Python modules (`auth`, `db`, `flights`, `mcp_server`, `drafts`, `sanitizer`) backed by an automated GitHub Actions `pytest` + adversarial security CI suite and `SECURITY.md`.
+- **`v1.1` — The "Apple" Front Door:** Introduce a calm, zero-jargon **Outcome Gallery** (*Personal Homework Tutor*, *YouTube Studio*, *Morning Newsroom*, *GitHub Repo Watchdog*) + **Approach Radar** as Screen 1, paired with a plain-English *"Plug In Your First Brain"* onramp — while keeping the full ATC **Flight Deck** one click away in Pro Mode.
+- **`v1.2` — Proof of Memory (Evals):** Build an external, deterministic evaluation & cartridge-grading harness comparing **Day-1 vs. Day-30** persistent-cartridge performance against stateless baselines.
+
+---
+
+## 7. Fun Meta-Experiment Backlog
 - **Dogfooding-Our-Dogfooding Feature:** Have `ai-analyst` examine **Membot + Memport** alongside **AgentJam**, **Varde**, **Webrail**, and **Zerogravity** on the **"Machine-First Web"** stack, then let `ai-journalist` weave it into an expanded v2 feature post.

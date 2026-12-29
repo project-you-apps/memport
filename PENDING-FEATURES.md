@@ -1,9 +1,9 @@
 # Memport — Pending Features & Wishlist
 
-*Last updated: 2026-12-27 · Editable working checklist of everything discussed so far that is **not built yet**.*  
+*Last updated: 2026-12-28 · Editable working checklist of everything discussed so far that is **not built yet**.*  
 *Feel free to edit, reorder, strike items, or add your own overnight ideas at the bottom!*
 
-> **Already live in Proto-Memport v0.9.8** (published MIT at `github.com/project-you-apps/memport`!): **Built-In Markdown Draft Editor (`✏️ Edit Here` + Split Preview + `Ctrl+S`) & External Editor Launcher (`↗ Open in Editor` — Notepad++/VS Code/System Default + focus auto-reload)**, **Expandable Drag-to-Resize `🎛 Flight Bay Pad` with Size/Memory-Matched Color-Tinted Animal Portraits**, **10-Step Video-Game Spotlight Walkthrough (`🎓 Tour`) + Auto-Expanding Multiline Chat + Inline Bay Rename (`❐`) + Membot-Offline Launch Guard**, **`⛽ Fuel Check Before Takeoff` + 1-Click `⛽ Refuel & Retry` (`Deep 4k` fuel preset)**, **Autopilot 48h Same-Topic / Entity Dedup**, **Editorial Desk Pipeline (`📥 Slush → ✏️ Editing → 👀 Reviewed → ✅ Final → 📰 Published → 📦 Archive` + auto-promote to `drafts/final/`)**, **`🌅 Fresh Day` Team Reset + `✓ Clear Cues` + Non-Destructive `💾 Export` & `📦 Clear Chat`**, **Collapsible Inline Chat Tool & Thinking Pills (`CC-13`)**, **`🛡️ secret_guard.py` Fail-Closed Credential Airlocks**, **`📋 Team Tasklists` (2,400-char steps) + `🚨 Hold the Presses!` Preemptive Stash Stack**, **`🎮 Live Controller Attribution & Collision Guard`**, **Phase 1 `🚑 Mayday Auto-Recovery Job Tickets`**, **Per-Bay Memory Aperture (`🎯 Laser / ⚖ Balanced / 🔭 Deep Dive`)**, **Anti-Ping-Pong Volley Cap (`2/agent`) + 3rd-Party Circle-Breaker + `🧹 New Topic` + Chat Cart Hygiene**, **Mid-Flight Provider Fallback Cascade (429 + Local OOM!)**, **3-State Ambient Room Listener**, **11-Mission Hands-On Tutorial (`docs/07-hands-on-tutorial.md`)**, **`📥 My Desk`**, **Team Hangars**, **8 Safety-First Blueprints**, **Native MCP (`POST /mcp`)**, and **Membraine `8300`**!
+> **Already live in Proto-Memport v0.9.11** (published MIT at `github.com/project-you-apps/memport`!): **Battle-Hardened Security (`v0.9.9 → v0.9.11`: Dual-Token RBAC `MEMPORT_OPERATOR_TOKEN` vs. least-privilege `MEMPORT_AGENT_TOKEN`, pure `HttpOnly; SameSite=Strict` cookie auth with zero `sessionStorage`, per-request Nonce CSP + local-only `img-src 'self' data:`, strict stdlib Markdown HTML XSS sanitizer, owner-only `0600` `.memport-tokens.json`, fail-closed `secret_guard.py`, monotonic `Hold at Gate` preservation + unified pre-flight clearance hook, 1-command air-gapped Docker Compose starter kit)**, **Built-In Markdown Draft Editor (`✏️ Edit Here` + Split Preview + `Ctrl+S`) & Allowlisted External Editor Launcher (`↗ Open in Editor`)**, **Expandable Drag-to-Resize `🎛 Flight Bay Pad`**, **10-Step Spotlight Walkthrough (`🎓 Tour`)**, **`⛽ Fuel Check` & `⛽ Refuel & Retry`**, **48h Same-Topic Dedup**, **Editorial Desk Pipeline (`📥 Slush → 📰 Published`)**, **`🌅 Fresh Day` Reset**, **`📋 Team Tasklists` + `🚨 Hold the Presses!`**, **Mid-Flight 429 & Local OOM Provider Fallback Cascade**, **Ambient Meeting Room**, **Team Hangars**, **8 Safety-First Blueprints**, **Native MCP (`POST /mcp`)**, and **Membraine `8300`**!
 
 ---
 
@@ -108,7 +108,21 @@
 
 ---
 
-## 7. Optional Testbed Housekeeping & Benchmarks (Backlog)
+## 7. The `v1.x` Series Milestones (Added Dec 28)
+- [ ] **`v1.0` — Production Backbone (Modular Architecture & Automated CI):**
+  - Split `server.py` cleanly into focused Python modules (`auth.py`, `db.py`, `flights.py`, `mcp_server.py`, `drafts.py`, `sanitizer.py`) while preserving Memport's zero-dependency stdlib spirit.
+  - Add an automated `pytest` + adversarial security/gate-enforcement CI workflow on GitHub Actions (covering dual-token RBAC, monotonic `Hold at Gate`, Nonce CSP, XSS sanitization, and `secret_guard` fail-closed startup on every PR).
+  - Add repository `SECURITY.md` with private vulnerability disclosure guidelines alongside GitHub Private Vulnerability Reporting.
+- [ ] **`v1.1` — The "Apple" Front Door (Plain-English Outcome Gallery & Approach Radar):**
+  - Two-tier UI: **Screen 1 (Everyday / Outcome Surface)** featuring zero-jargon Outcome Templates (*"Turn my class notes into a Personal Homework Tutor"*, *"Plan & script my weekly YouTube Video"*, *"Morning Newsroom Briefing"*, *"GitHub Repo Watchdog"*) + calm **Approach Radar** + **Bay Pad**, with **Screen 2 (`✈ Pro Flight Deck`)** one tab away for full ATC controls.
+  - Plain-English consumer quickstart docs + 3-minute **"Plug In Your First Brain"** wizard (Cloudflare free tier / Ollama local / Frontier BYOA).
+- [ ] **`v1.2` — Proof of Memory (Evals & Deterministic Cartridge Grading):**
+  - Automated **Day-1 vs. Day-30** evaluation harness measuring whether persistent Membot cartridges + Why Notes measurably improve output quality, accuracy, and voice consistency over a stateless baseline.
+  - External, deterministic cartridge grading & quality scoring sitting outside the agent loop.
+
+---
+
+## 8. Optional Testbed Housekeeping & Benchmarks (Backlog)
 - [ ] Clear legacy Admin-only file ACLs on `cartridges\*.npz` if Vector+ Studio hits permission errors (`icacls`).
 - [ ] Optional backfill of Dec 15's 10 Analyst + 5 Journalist pre-cart outputs into `newsroom-analysis` / `newsroom-drafts`.
 - [ ] Polish 5 minor QA edge cases logged in `agent-testbed-qa` for `capture_transcript.py`.
@@ -116,7 +130,7 @@
 
 ---
 
-## 8. Andy's Scratchpad (Drop Any New Ideas Here!)
+## 9. Andy's Scratchpad (Drop Any New Ideas Here!)
 - [ ] **Bounded Autonomous "Work & Play" Self-Prompting Loop (Idle Exploration)** *(Andy's Dec 21 idea!)* — Scheduled idle exploration loop where an agent can surf/research topics of interest into an Idea Cart while Andy is away, then act on bounded self-generated follow-up prompts — strictly guarded through Membraine `8300` prompt-injection scanning (never feeding raw external web text straight into an imperative prompt) + `🚦 Hold at Gate` for any external side effects.
 - [ ] *(All earlier Dec 17 items — `(a)–(f1)`, Connectors, Tooltips, and Help System/Expanded Tutorial — have been folded cleanly into Sections 1, 3, and 6 above. Drop your next batch of ideas right here anytime!)*
  
